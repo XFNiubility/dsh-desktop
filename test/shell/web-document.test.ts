@@ -2,7 +2,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { authenticateWebHost, dispatchAppDocument, forwardWebRequest, removeLegacyHostCookies, serveWebDocument } from '../../src/main/shell/window/web-document'
+import { dispatchAppDocument, forwardWebRequest, removeLegacyHostCookies, serveWebDocument } from '../../src/main/shell/window/web-document'
 import { resolveDesktopPaths } from '../../src/main/shell/paths'
 import { desktopErrorState } from '../../src/main/shell/backend/startup-error'
 import { readDesktopHostEvent } from '../../src/main/shell/backend/host-process'
@@ -28,19 +28,13 @@ describe('shell document and paths', () => {
     await writeFile(join(root, 'index.html'), '<head><title>DSH</title>')
     const index = await serveWebDocument(new Request('dsh-app://app/'), root)
     expect(index.status).toBe(200)
-    expect(await index.text()).toContain('__DSH_BOOT_READY__')
+    const html = await index.text()
+    expect(html).toContain('<head><meta name="color-scheme" content="light dark">')
+    expect(html).toContain('__DSH_BOOT_READY__')
     const escaped = await serveWebDocument(new Request('dsh-app://app/foo:bar'), root)
     expect(escaped.status).toBe(400)
     const missing = await serveWebDocument(new Request('dsh-app://app/missing.js'), root)
     expect(missing.status).toBe(404)
-  })
-
-  it('keeps only the host cookie name and value', async () => {
-    globalThis.fetch = (async () => new Response(null, {
-      status: 303,
-      headers: { 'set-cookie': 'dsh=token; HttpOnly; Path=/' }
-    })) as typeof fetch
-    await expect(authenticateWebHost('http://127.0.0.1:9/')).resolves.toBe('dsh=token')
   })
 
   it('removes leftover host auth cookies for the hostname and keeps unrelated cookies', async () => {
@@ -100,6 +94,31 @@ describe('shell document and paths', () => {
     expect(readDesktopHostEvent({ type: 'fatal', message: 'stopped', diagnostic: 'activate failed' })).toEqual({
       type: 'fatal', message: 'stopped', diagnostic: 'activate failed'
     })
+    expect(readDesktopHostEvent({
+      type: 'fatal',
+      message: 'stopped',
+      pluginFailures: [{ stage: 'apply', packageName: 'my-bundle', message: 'boom', chain: [] }]
+    })).toMatchObject({ pluginFailures: [{ packageName: 'my-bundle' }] })
+    expect(readDesktopHostEvent({
+      type: 'ready',
+      url: 'http://127.0.0.1:9/',
+      pluginFailures: [{ secret: true }]
+    })).toMatchObject({ type: 'ready', url: 'http://127.0.0.1:9/' })
+    expect(readDesktopHostEvent({
+      type: 'ready',
+      url: 'http://127.0.0.1:9/',
+      pluginFailures: [{ secret: true }]
+    })).not.toHaveProperty('pluginFailures')
+    expect(readDesktopHostEvent({
+      type: 'fatal',
+      message: 'stopped',
+      pluginFailures: [{ secret: true }, 'bad', { stage: 'import', packageName: 'kept-bundle', message: 'boom' }]
+    })).toEqual({
+      type: 'fatal',
+      message: 'stopped',
+      pluginFailures: [{ stage: 'import', packageName: 'kept-bundle', message: 'boom' }]
+    })
+    expect(readDesktopHostEvent({ type: 'plugin-status', pluginFailures: 'bad' })).toEqual({ type: 'plugin-status' })
     expect(readDesktopHostEvent({ type: 'starting', runId: 'not-a-uuid' })).toBeUndefined()
   })
 })

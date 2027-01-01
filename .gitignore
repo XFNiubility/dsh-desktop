@@ -27,10 +27,12 @@ __pycache__/
 /artifacts/
 
 # Local-only design docs
-docs/plugin-management.zh.md
-docs/default-capabilities.zh.md
-docs/mobile-connection-latency.zh.md
-docs/history/harness-0.2.2-rc.4-rc.5-test-cases.md
+docs/design/plugin-management.zh.md
+docs/design/default-capabilities.zh.md
+docs/design/mobile-connection-latency.zh.md
+
+# Case files stay local and are not committed
+docs/cases/
 
 # Local pnpm content store
 /.pnpm-store/
@@ -46,3 +48,6 @@ docs/history/harness-0.2.2-rc.4-rc.5-test-cases.md
 
 # Snapshots fetched by scripts/upstream-diff.mjs. Not source.
 /.upstream-cache/
+
+# Local scratch scripts. Not product source.
+/.tmp-work/

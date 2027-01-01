@@ -1,3 +1,4 @@
+import { COMPUTER_USE_SWITCH } from './profile/computer-use-identity'
 import type { ProfileCompatibilityIssue } from './profile/profile-compatibility'
 import type { PluginHealthReport, PluginHealthStatus } from './recovery/plugin-market-check'
 
@@ -57,7 +58,21 @@ export interface SafeModeBackupViewModel {
   deleteConfirm: string
 }
 
+export interface SafeModeProfileReport {
+  name: string
+  status: string
+  detail?: string
+  repairable?: boolean
+}
+
+export interface SafeModeProfileMaintenance {
+  reports: readonly SafeModeProfileReport[]
+  canInspect: boolean
+  canRepair: boolean
+}
+
 export interface SafeModeViewModel {
+  profileMaintenance?: SafeModeProfileMaintenance
   locale: SafeModeLocale
   brand: string
   badge: string
@@ -137,7 +152,9 @@ function summarizeLongNotice(notice: string | undefined, locale: SafeModeLocale)
 
 export function buildSafeModeViewModel(options: {
   locale: SafeModeLocale
+  productName?: string
   plugins: readonly string[]
+  profileMaintenance?: SafeModeProfileMaintenance
   disabledPlugins?: readonly string[]
   suspectedPlugins?: readonly string[]
   issues?: readonly ProfileCompatibilityIssue[]
@@ -252,6 +269,7 @@ export function buildSafeModeViewModel(options: {
 
     return {
       name,
+      ...(name === COMPUTER_USE_SWITCH ? { displayName: options.locale === 'zh' ? '自动电脑操作' : 'Computer Use' } : {}),
       statusLabel: labels.length > 0
         ? options.locale === 'zh'
           ? `（${labels.join('，')}）`
@@ -374,7 +392,8 @@ export function buildSafeModeViewModel(options: {
   if (options.locale === 'zh') {
     return {
       locale: 'zh',
-      brand: 'DSH Desktop',
+      profileMaintenance: options.profileMaintenance,
+      brand: options.productName ?? 'DSH Desktop',
       badge: '安全模式',
       heading: '',
       summary: '当前处于安全模式，尚未恢复正常启动。可能由插件导致，可在此停用后重启验证；插件和数据都会保留。',
@@ -401,7 +420,7 @@ export function buildSafeModeViewModel(options: {
       restartLabel: '重启并验证',
       restartBusyLabel: '正在重启…',
       restartConfirm: safeModeExitConfirmation(blockingGroups, 'zh'),
-      quitLabel: '退出 DSH Desktop',
+      quitLabel: `退出 ${options.productName ?? 'DSH Desktop'}`,
       notice: options.notice,
       noticeSummary: summarizeLongNotice(options.notice, 'zh'),
       noticeTone: options.noticeTone,
@@ -416,7 +435,8 @@ export function buildSafeModeViewModel(options: {
 
   return {
     locale: 'en',
-    brand: 'DSH Desktop',
+    profileMaintenance: options.profileMaintenance,
+    brand: options.productName ?? 'DSH Desktop',
     badge: 'Safe Mode',
     heading: '',
     summary: 'You are in Safe Mode; normal startup has not recovered. A plugin may be responsible. Disable it here, then restart to verify; plugin files and data are kept.',
@@ -443,7 +463,7 @@ export function buildSafeModeViewModel(options: {
     restartLabel: 'Restart and verify',
     restartBusyLabel: 'Restarting…',
     restartConfirm: safeModeExitConfirmation(blockingGroups, 'en'),
-    quitLabel: 'Quit DSH Desktop',
+    quitLabel: `Quit ${options.productName ?? 'DSH Desktop'}`,
     notice: options.notice,
     noticeSummary: summarizeLongNotice(options.notice, 'en'),
     noticeTone: options.noticeTone,

@@ -53,6 +53,21 @@ afterEach(async () => {
 })
 
 describe('LAN mobile bridge address policy', () => {
+  it('propagates the configured product name to served pages', async () => {
+    const bridge = new LanMobileBridge({ harnessUrl: () => 'http://127.0.0.1:9999', productName: 'Acme Desktop' })
+    bridges.push(bridge)
+    const { port, cookie } = await pairBridge(bridge)
+    const desktopCookie = await authorizeDesktop(bridge)
+    const home = await fetch(`http://127.0.0.1:${port}/`, { headers: { cookie } })
+    expect(await home.text()).toContain('<title>Acme Desktop</title>')
+    const reconnect = await fetch(`http://127.0.0.1:${port}/disconnected`)
+    expect(await reconnect.text()).toContain('<title>Reconnect Acme Desktop</title>')
+    const desktop = await fetch(`http://127.0.0.1:${port}/desktop`, { headers: { cookie: desktopCookie } })
+    const html = await desktop.text()
+    expect(html).toContain('aria-label="Acme Desktop"')
+    expect(html).toContain('Keep this computer awake and Acme Desktop running')
+  })
+
   it('keeps failed listens retryable and starts after the port is released', async () => {
     const occupied = createServer()
     servers.push(occupied)
@@ -68,6 +83,50 @@ describe('LAN mobile bridge address policy', () => {
 
     expect((await bridge.start()).port).toBe(port)
     expect(bridge.createDesktopUrl()).toBeDefined()
+  })
+
+  it('shares one in-flight start when the preferred port stays busy', async () => {
+    const occupied = createServer()
+    servers.push(occupied)
+    await new Promise<void>(resolve => occupied.listen(0, '0.0.0.0', resolve))
+    const port = (occupied.address() as AddressInfo).port
+    const bridge = new LanMobileBridge({ harnessUrl: () => undefined, port })
+    bridges.push(bridge)
+
+    const results = await Promise.allSettled([bridge.start(), bridge.start()])
+    expect(results.map(result => result.status)).toEqual(['rejected', 'rejected'])
+    for (const result of results) {
+      expect(result.status === 'rejected' ? result.reason : undefined).toMatchObject({ code: 'EADDRINUSE' })
+    }
+    expect(bridge.createDesktopUrl()).toBeUndefined()
+    await expect(bridge.start()).rejects.toMatchObject({ code: 'EADDRINUSE' })
+  })
+
+  it('listens on an ephemeral port when fallback is enabled and the preferred port is busy', async () => {
+    const occupied = createServer()
+    servers.push(occupied)
+    await new Promise<void>(resolve => occupied.listen(0, '0.0.0.0', resolve))
+    const preferred = (occupied.address() as AddressInfo).port
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const bridge = new LanMobileBridge({
+      harnessUrl: () => undefined,
+      port: preferred,
+      fallbackOnAddressInUse: true
+    })
+    bridges.push(bridge)
+    try {
+      const [started, again] = await Promise.all([bridge.start(), bridge.start()])
+      expect(started.port).toBeTypeOf('number')
+      expect(started.port).not.toBe(preferred)
+      expect(again.port).toBe(started.port)
+      expect(started.desktopUrl).toBe(`http://127.0.0.1:${started.port}/desktop`)
+      expect(bridge.createDesktopUrl()).toContain(`127.0.0.1:${started.port}/desktop?k=`)
+      expect((await bridge.start()).port).toBe(started.port)
+      expect(warn).toHaveBeenCalledOnce()
+      expect(warn).toHaveBeenCalledWith(`Phone bridge port ${preferred} is in use; listening on ${started.port}.`)
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('allows loopback and RFC1918 addresses', () => {
@@ -136,7 +195,8 @@ describe('LAN mobile bridge pairing surface', () => {
       expect(html).toContain('id="qrLoading" class="qr-loading show"')
       expect(html).toContain('selectedTunnelTab=true')
       expect(html).toContain('if(tunnelLoading)startTunnelProgress(true)')
-      expect(html).toContain('id="qrCode" hidden')
+      expect(html).toMatch(/<div id="qrCode"[^>]* hidden>/)
+      expect(html).toMatch(/<div id="urlRow"[^>]* hidden>/)
       const statusUrl = `http://127.0.0.1:${snapshot.port}/desktop/tunnel/status`
       const pending = await fetch(statusUrl, { headers })
       expect(pending.status).toBe(200)
@@ -180,7 +240,7 @@ describe('LAN mobile bridge pairing surface', () => {
     const cookie = await authorizeDesktop(bridge)
     const response = await fetch(snapshot.desktopUrl!, { headers: { cookie } })
     expect(response.status).toBe(200)
-    expect(await response.text()).toContain('Connect a mobile device')
+    expect(await response.text()).toContain('<title>Connect phone</title>')
   })
 
   it('offers a reconnect page without exposing mobile APIs before approval', async () => {
@@ -642,7 +702,10 @@ describe('LAN mobile bridge pairing surface', () => {
     const managementPage = await fetch(`http://127.0.0.1:${snapshot.port}/desktop`, {
       headers: { cookie: desktopCookie }
     })
-    expect(await managementPage.text()).toContain('Manage phone connection')
+    const management = await managementPage.text()
+    expect(management).toContain('<body class="phone-connected">')
+    expect(management).toContain('<h2>Phone connected</h2>')
+    expect(management).toContain('onclick="disconnectPhone()">Disconnect</button>')
     const blockedModeSwitch = await fetch(
       `http://127.0.0.1:${snapshot.port}/desktop/tunnel/toggle`,
       {
@@ -846,6 +909,62 @@ describe('LAN mobile bridge pairing surface', () => {
     expect(listed.status).toBe(200)
     expect(seen.some(item => item.cookie === 'session=desktop-cookie')).toBe(true)
     expect(seen.some(item => item.url?.includes('spent-token') === true)).toBe(false)
+  })
+
+  it('forwards session.models to the settings catalog and keeps the body', async () => {
+    const catalog = {
+      default: { provider: 'openai', model: 'sol', reasoningEffort: 'medium' },
+      routableProviders: ['openai'],
+      groups: [{
+        id: 'openai',
+        name: 'OpenAI',
+        models: [{
+          id: 'sol',
+          name: 'Sol',
+          reasoning: { efforts: [{ id: 'medium', name: 'Medium' }], defaultEffort: 'medium' }
+        }]
+      }],
+      failures: []
+    }
+    const seen: { url: string | undefined; args: unknown }[] = []
+    const harness = createServer(async (request, response) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(Buffer.from(chunk))
+      const body = Buffer.concat(chunks).toString('utf8')
+      if (body.length === 0) {
+        response.statusCode = 204
+        response.end()
+        return
+      }
+      const envelope = JSON.parse(body) as {
+        rpcId?: unknown
+        payload?: { args?: unknown }
+      }
+      seen.push({ url: request.url, args: envelope.payload?.args })
+      if (request.url !== '/api/models/catalog') {
+        response.statusCode = 404
+        response.end()
+        return
+      }
+      response.setHeader('content-type', 'application/json')
+      response.end(JSON.stringify({
+        type: 'server-response',
+        rpcId: envelope.rpcId,
+        result: { ok: true, value: catalog }
+      }))
+    })
+    servers.push(harness)
+    await new Promise<void>((resolve) => harness.listen(0, '127.0.0.1', resolve))
+    const harnessPort = (harness.address() as AddressInfo).port
+    const bridge = new LanMobileBridge({
+      harnessUrl: () => `http://127.0.0.1:${harnessPort}`
+    })
+    bridges.push(bridge)
+    const { port, cookie } = await pairBridge(bridge)
+    const listed = await mobileRpc(port, cookie, 'session.models', { sessionId: 'session-1' })
+    expect(listed.status).toBe(200)
+    expect(await listed.json()).toEqual({ ok: true, value: catalog })
+    expect(seen).toEqual([{ url: '/api/models/catalog', args: {} }])
   })
 
   it('streams native session follow snapshots and events to an authorized phone', async () => {

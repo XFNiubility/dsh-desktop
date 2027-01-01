@@ -1,8 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { loadProfileDirectory } from '@deepseek-ai/dsh-app-boot'
+import { enableDesktopTrialProfile, loadProfileDirectory } from '@deepseek-ai/dsh-app-boot'
 import { inspectProfileBootInputs } from '../src/main/profile/profile-boot-preflight'
 import { setHostPluginEnabled } from '../src/main/profile/host-plugin-state'
 import { projectRoot } from './patch-path'
@@ -35,7 +35,9 @@ describe('normal Profile boot preflight', () => {
     expect(JSON.parse(await readFile(manifestPath, 'utf8'))).toEqual(manifest)
     manifest.dsh.bundle.platforms = []
     await writeFile(manifestPath, JSON.stringify(manifest))
-    expect(() => loadProfileDirectory('test', profile, join(profile, 'missing-app', 'package.json'))).toThrow('failed to prepare profile bundle')
+    const malformed = loadProfileDirectory('test', profile, join(profile, 'missing-app', 'package.json'))
+    expect(malformed.layers).toEqual([])
+    expect(malformed.skippedBundles).toEqual([{ packageName: 'test-startup-bundle', reason: expect.any(String) }])
   })
 
   it('allows stale version declarations without granting exemptions or changing manifests', async () => {
@@ -47,10 +49,24 @@ describe('normal Profile boot preflight', () => {
     const before = await readFile(join(profile, 'package.json'), 'utf8')
     await writeFile(manifestPath, manifest)
     expect(await check()).toBeUndefined()
+    const load = () => loadProfileDirectory('test', profile, join(profile, 'missing-app', 'package.json'))
+    expect(load().skippedBundles[0]?.reason).toContain('incompatible with dsh')
+    const release = enableDesktopTrialProfile(profile)
+    try {
+      expect(load().layers.map(layer => layer.packageName)).toEqual(['test-startup-bundle'])
+      const other = await fixture()
+      await writeFile(join(other.bundle, 'package.json'), manifest)
+      expect(loadProfileDirectory('test', other.profile, join(other.home, 'app', 'package.json')).layers).toEqual([])
+    } finally {
+      release()
+    }
+    expect(load().layers).toEqual([])
     expect(await readFile(manifestPath, 'utf8')).toBe(manifest)
     expect(await readFile(join(profile, 'package.json'), 'utf8')).toBe(before)
     await writeFile(manifestPath, manifest.replace('"0.1.7-rc.1"', '123'))
-    expect((await check())?.message).toContain('must be a string')
+    expect(await check()).toBeUndefined()
+    expect(loadProfileDirectory('test', profile, join(profile, 'missing-app', 'package.json')).skippedBundles)
+      .toEqual([{ packageName: 'test-startup-bundle', reason: expect.stringContaining('must be a string') }])
   })
 
   it('accepts readable layers without evaluating config or modifying user files', async () => {
@@ -69,12 +85,12 @@ describe('normal Profile boot preflight', () => {
     if (broken === 'profile-yaml') await writeFile(join(profile, 'cordis.patch.yml'), '[broken')
     if (broken === 'home-yaml') await writeFile(join(home, 'cordis.patch.yml'), '[broken')
     const problem = await check()
-    expect(problem?.message).toEqual(expect.any(String))
     if (broken === 'bundle' || broken === 'patch') {
-      expect(problem?.message).toContain('test-startup-bundle')
-      // Safe Mode points at this package instead of re-parsing the message.
-      expect(problem?.packageName).toBe('test-startup-bundle')
+      expect(problem).toBeUndefined()
+      expect(loadProfileDirectory('test', profile, join(profile, 'missing-app', 'package.json')).skippedBundles)
+        .toEqual([{ packageName: 'test-startup-bundle', reason: expect.any(String) }])
     } else {
+      expect(problem?.message).toEqual(expect.any(String))
       expect(problem?.packageName).toBeUndefined()
     }
   })
@@ -88,7 +104,9 @@ describe('normal Profile boot preflight', () => {
   it('skips a disabled incompatible or missing bundle before startup checks', async () => {
     const { profile, bundle, check } = await fixture()
     await writeFile(join(bundle, 'package.json'), '{broken')
-    expect((await check())?.packageName).toBe('test-startup-bundle')
+    expect(await check()).toBeUndefined()
+    expect(loadProfileDirectory('dsh-desktop', profile, join(profile, 'missing-app', 'package.json')).skippedBundles)
+      .toEqual([{ packageName: 'test-startup-bundle', reason: expect.any(String) }])
     await mkdir(join(profile, '.dsh-market'))
     const statePath = join(profile, '.dsh-market', 'state.json')
     await writeFile(statePath, JSON.stringify({ disabled: ['test-startup-bundle'] }))
@@ -97,10 +115,12 @@ describe('normal Profile boot preflight', () => {
     await rm(bundle, { recursive: true })
     expect(await check()).toBeUndefined()
     await writeFile(statePath, JSON.stringify({ disabled: [] }))
-    expect((await check())?.packageName).toBe('test-startup-bundle')
+    expect(await check()).toBeUndefined()
+    expect(loadProfileDirectory('dsh-desktop', profile, join(profile, 'missing-app', 'package.json')).skippedBundles)
+      .toEqual([{ packageName: 'test-startup-bundle', reason: expect.any(String) }])
   })
 
-  it.each(['dsh-image-generation', 'test-startup-bundle'])('sends a duplicate %s bundle to Recovery without changing the manifest', async (name) => {
+  it.each(['dsh-image-generation', 'test-startup-bundle'])('preserves %s market bundles and rejects only actual host duplicates', async (name) => {
     const { home, profile } = await fixture()
     const manifestPath = join(profile, 'package.json')
     const manifest = JSON.stringify({
@@ -109,8 +129,10 @@ describe('normal Profile boot preflight', () => {
     })
     await writeFile(manifestPath, manifest)
     if (name !== 'test-startup-bundle') {
-      await symlink(join(projectRoot, 'node_modules', name),
-        join(profile, 'node_modules', name), 'junction')
+      const marketBundle = join(profile, 'node_modules', name)
+      await mkdir(marketBundle)
+      await writeFile(join(marketBundle, 'package.json'), JSON.stringify({ name, dsh: { bundle: { patch: 'cordis.patch.yml' } } }))
+      await writeFile(join(marketBundle, 'cordis.patch.yml'), '- insert:\n    - id: market-image\n      name: dsh-image-generation\n')
     }
     const entry = join(home, 'app', 'lib', 'bin.js')
     const hostPatch = name === 'test-startup-bundle'
@@ -120,7 +142,9 @@ describe('normal Profile boot preflight', () => {
       await writeFile(hostPatch, '- insert:\n    - id: host-test\n      name: test-startup-bundle\n')
     } else {
       expect(await inspectProfileBootInputs(home, entry, hostPatch)).toBeUndefined()
-      await setHostPluginEnabled(home, name, true)
+      expect(await readFile(hostPatch, 'utf8')).not.toContain(name)
+      expect(await readFile(manifestPath, 'utf8')).toBe(manifest)
+      return
     }
     expect(await inspectProfileBootInputs(home, entry, hostPatch)).toEqual({
       message: expect.stringContaining('enabled in both'),

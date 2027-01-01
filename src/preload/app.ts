@@ -13,12 +13,17 @@ import { createSidebarBrowserBridge } from './sidebar-browser'
 import { usesDesktopCaption } from '../shared/desktop-menu'
 import { markDesktopPlatform } from './desktop-platform'
 import { mountMacosPreviewChrome } from './macos-window-chrome'
-import { mountMacosWindowTheme } from './macos-window-theme'
+import { readDesktopBoot } from './boot-retry'
+import { mountWindowTheme } from './window-theme'
 import { mountDesktopUpdateUi } from './desktop-update-ui'
+import { mountPluginFailureNotice } from './plugin-failure-notice'
 import { markWindowsTitlebar, mountWindowsTitlebarLayout } from './windows-titlebar'
 import { mountSafeModeFrame } from './safe-mode-frame'
 import { isSafeModeRenderer } from '../main/shell/mobile-pairing'
 import { installScrollDragRegionRefresh } from './scroll-drag-region-refresh'
+import { preloadProductName } from './product-name'
+import { acceptsGuestKeyboardInput } from './guest-keyboard'
+import { installAppNavigationGuard } from './app-navigation'
 
 const appDocument = location.protocol === `${SCHEME}:` && location.hostname === 'app'
 const webImportDocument = location.protocol === 'file:' && location.pathname.endsWith('/web-import.html')
@@ -41,7 +46,16 @@ if (webImportDocument) {
   })
 }
 
+ipcRenderer.on('desktop:dialog-visibility', (_event, open: unknown) => {
+  const visible = open === true
+  document.documentElement?.toggleAttribute('data-dsh-desktop-dialog-open', visible)
+  // Workbench overlays still key off the previous About attribute.
+  document.documentElement?.toggleAttribute('data-dsh-about-open', visible)
+})
+
 if (appDocument) {
+  contextBridge.exposeInMainWorld('__DSH_PRODUCT_NAME__', preloadProductName(process.argv))
+  installAppNavigationGuard(window)
   markDesktopPlatform(document, process.platform)
   if (process.platform === 'darwin') {
     mountMacosPreviewChrome(document, () => webFrame.getZoomFactor(), listener => {
@@ -51,26 +65,38 @@ if (appDocument) {
       ipcRenderer.on(DESKTOP_IPC.windowFullscreen, receive)
       return () => ipcRenderer.off(DESKTOP_IPC.windowFullscreen, receive)
     })
-    // The page publishes data-ds-theme-source before the sidebar paints.
-    // Native vibrancy follows that source only after the main process sees it.
-    const mountTheme = (): void => {
-      if (document.body === null) return
-      const dispose = mountMacosWindowTheme(document, ipcRenderer)
-      window.addEventListener('unload', dispose, { once: true })
-    }
-    if (document.body !== null) mountTheme()
-    else document.addEventListener('DOMContentLoaded', mountTheme, { once: true })
   }
+  const mountTheme = (): void => {
+    if (document.body === null) return
+    const dispose = mountWindowTheme(document, ipcRenderer)
+    window.addEventListener('unload', dispose, { once: true })
+  }
+  if (document.body !== null) mountTheme()
+  else document.addEventListener('DOMContentLoaded', mountTheme, { once: true })
   setupDesktopStoragePersistence()
   // The custom-scheme preload runs before documentElement exists. Mounting the
   // update card at that moment throws and drops the rest of this bridge.
-  const mountUpdateUi = () => { mountDesktopUpdateUi() }
+  const mountUpdateUi = () => { mountDesktopUpdateUi({ surface: 'notice' }) }
   if (document.documentElement) mountUpdateUi()
   else document.addEventListener('DOMContentLoaded', mountUpdateUi, { once: true })
+  if (!isSafeModeRenderer(process.argv)) mountPluginFailureNotice()
   mountSafeModeFrame()
+  // Only acknowledge the Host that supplied this document's first boot payload.
+  const documentId = crypto.randomUUID()
+  const documentRegistered = ipcRenderer.invoke(DESKTOP_IPC.bootDocument, documentId)
+  void documentRegistered.catch(() => {})
+  let bootGeneration: number | undefined
   contextBridge.exposeInMainWorld('dshDesktopBoot', {
-    ready: () => ipcRenderer.invoke(DESKTOP_IPC.boot) as Promise<unknown>,
-    failed: (message: string) => ipcRenderer.invoke(DESKTOP_IPC.bootFailed, message) as Promise<void>
+    ready: async () => {
+      await documentRegistered
+      const payload: unknown = await readDesktopBoot(ipcRenderer, documentId)
+      if (payload !== null && typeof payload === 'object' && 'generation' in payload && typeof payload.generation === 'number') {
+        bootGeneration ??= payload.generation
+      }
+      return payload
+    },
+    mounted: () => { void documentRegistered.then(() => ipcRenderer.invoke(DESKTOP_IPC.enterWorkspace, bootGeneration, documentId)).catch(console.error) },
+    failed: (message: unknown) => documentRegistered.then(() => ipcRenderer.invoke(DESKTOP_IPC.bootFailed, message, documentId)) as Promise<void>
   })
   contextBridge.exposeInMainWorld('__DSH_HOST_PATHS__', {
     pathFor: (file: File) => webUtils.getPathForFile(file)
@@ -84,7 +110,7 @@ if (appDocument) {
 
 const desktopBridge: {
   protocolVersion: number
-  openMobilePairing?: () => Promise<void>
+  openMobilePairing?: () => Promise<{ ok?: boolean; error?: string } | void>
   getMobileStatus?: () => Promise<{ connected?: boolean }>
   onMobileStatus?: (listener: (status: { connected: boolean }) => void) => () => void
   openRepairAgent?: () => Promise<{ ok?: boolean; error?: string }>
@@ -114,12 +140,7 @@ if (appDocument) {
     closeWindow: revision => ipcRenderer.invoke(DESKTOP_IPC.shortcutsCloseWindow, revision) as Promise<void>,
     subscribe: listener => {
       const handle = (_event: IpcRendererEvent, input: DesktopShortcutInput): void => {
-        if (input.kind === 'iframe' || input.kind === 'webview') {
-          const element = document.activeElement
-          if (!(element instanceof HTMLIFrameElement) || !element.isConnected || input.frameName === ''
-            || element.name !== input.frameName) return
-          if (!element.matches('iframe[data-sidebar-browser-frame], iframe[data-html-preview]')) return
-        }
+        if (!acceptsGuestKeyboardInput(document, input)) return
         listener(input)
       }
       ipcRenderer.on(DESKTOP_IPC.shortcutsInput, handle)
@@ -155,7 +176,7 @@ if (appDocument) {
   desktopBridge.acknowledgeRepairDraft = (sessionId, token) => ipcRenderer.invoke(DESKTOP_IPC.repairDraftAck, sessionId, token) as Promise<{ ok: boolean }>
 }
 if (appDocument && !isSafeModeRenderer(process.argv)) {
-  desktopBridge.openMobilePairing = () => ipcRenderer.invoke(DESKTOP_IPC.mobileOpen) as Promise<void>
+  desktopBridge.openMobilePairing = () => ipcRenderer.invoke(DESKTOP_IPC.mobileOpen) as Promise<{ ok?: boolean; error?: string } | void>
   desktopBridge.getMobileStatus = () => ipcRenderer.invoke(DESKTOP_IPC.mobileStatus) as Promise<{ connected?: boolean }>
   desktopBridge.onMobileStatus = listener => {
     const receive = (_event: IpcRendererEvent, status: unknown): void => {

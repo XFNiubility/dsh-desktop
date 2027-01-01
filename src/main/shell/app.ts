@@ -1,13 +1,16 @@
 import { requireDesktopPlatform } from '../../shared/desktop-platform'
+import type { PluginStartupFailure } from '../../shared/plugin-startup-failure'
 import { attachDesktopProductWindow, readDesktopProductMobileExtension, disposeDesktopProduct, readDesktopProductEnvironment, startDesktopProduct } from './product-runtime'
 import { existsSync, readFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, protocol, session, shell, Tray, type IpcMainInvokeEvent, type MenuItemConstructorOptions } from 'electron'
+import { fileURLToPath } from 'node:url'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, powerMonitor, protocol, session, shell, Tray, type IpcMainInvokeEvent, type MenuItemConstructorOptions } from 'electron'
 import { DesktopStorageManager } from '../profile/desktop-storage'
-import { prepareGenerationsForLaunch } from '../profile/generation-launch'
+import { prepareDesktopProfileForHost } from './profile-startup'
+import { ShellProfileMaintenance } from './profile-maintenance'
 import { FATAL_REPORT_NAME, recordFatalFailure, redactFatalText } from '../recovery/fatal-entry'
+import { restoreLegacyModelLists } from '../profile/legacy-model-list'
 import { migrateWebProfile } from '../profile/profile-rename'
 import { desktopDiagnostics, initializeDesktopService } from '../desktop-service'
 import { emptyGpuExitContext, type GpuExitContext } from '../gpu-fallback'
@@ -20,7 +23,8 @@ import { RepairSessionStore } from '../recovery/repair-agent-sessions'
 import { LanMobileBridge } from '../mobile/lan-mobile-bridge'
 import { createFilePairingPinStore, pairingPinStorePath } from '../mobile/pairing-pin-store'
 import { ensureSafeModeProfile, SAFE_MODE_PROFILE } from '../recovery/safe-mode-profile'
-import { checkForUpdates, getUpdateStatus, registerUpdateHandlers, startUpdateManager } from '../update/update-manager'
+import { checkForUpdates, getUpdateStatus, initializeUpdateManager, publishUpdateStatus, registerUpdateHandlers, startAutomaticUpdateChecks, startUpdateManager, trustUpdateContents } from '../update/update-manager'
+import { bindMainWindowOpenUpdateDialog, DesktopDialogView } from './desktop-dialog-view'
 import { aboutDetail, bundledHarnessVersion } from '../version-info'
 import {
   resolveHarnessLocale,
@@ -35,6 +39,7 @@ import { workspaceDirectoryPrompt } from './directory-picker'
 import { clearNativeLocaleAttempt, confirmNativeLocaleRestart, NativeDirectoryPicker, nativeLocaleRelaunchArguments, shouldCalibrateNativeLocale } from './native-locale'
 import { nativeLocaleMessages } from './native-locale-messages'
 import { savedDesktopLocaleValue } from './desktop-locale-preference'
+import { inheritMissingDesktopTheme, savedDesktopThemePreference } from './desktop-theme-preference'
 import { desktopLocale as matchDesktopLocale, desktopLanguageState, effectiveNativeLocale, legacyLocale } from '../../shared/desktop-locale'
 import { updateText } from '../../shared/desktop-update-messages'
 import { desktopDailyText } from '../../shared/desktop-daily-messages'
@@ -47,7 +52,7 @@ import { buildWebImportViewModel } from '../web-import-view'
 import { DesktopBackendController } from './backend/backend-controller'
 import { DesktopBootSession, retainDesktopBoot } from './backend/boot-session'
 import { DesktopHostFatalError, DesktopHostProcess } from './backend/host-process'
-import { crashUploadProfile, createCrashUpload } from './crash-upload'
+import { createCrashUpload } from './crash-upload'
 import { HarnessLog } from './harness-log'
 import { continueAfterHostStartup, createHostFailureIntake } from './host-failure-intake'
 import { readDesktopLoginShellEnvironment, resolveDesktopLoginShellConfig } from './backend/login-shell-environment'
@@ -56,6 +61,7 @@ import { ENTERPRISE_URL, aboutUsesPage, buildDarwinDesktopMenu, buildWindowsAppl
 import { installDesktopShortcuts, type DesktopShortcutController } from './keyboard'
 import { installDesktopFileDrag } from './file-drag'
 import { runQuitSteps } from './quit-steps'
+import { DesktopQuitConfirmation } from './quit-confirmation'
 import { SidebarBrowserGuests } from '../sidebar-browser'
 import { SIDEBAR_BROWSER_IPC } from '../../shared/sidebar-browser'
 import { officeLaunchPaths, resolvePrimaryRuntime } from './office-launch'
@@ -68,12 +74,18 @@ import {
   desktopMobilePort,
   hostSessionCookie,
   loopbackHarnessOrigin,
+  mobileOpenFailure,
   SAFE_MODE_RENDERER_FLAG
 } from './mobile-pairing'
 import { presentMobilePairing } from './mobile-window'
 import { DESKTOP_PROFILE } from './safe-mode-page'
-import { isStartupRecoveryPageUrl, loadStartupRecoveryPlan, readStartupRecoveryNavigation, recordStartupRepairRound, startupRecoveryTargets } from './startup-recovery'
+import { isStartupRecoveryPageUrl, loadStartupRecoveryPlan, readStartupRecoveryNavigation, recordStartupRepairRound } from './startup-recovery'
+import { readWebBootFailure } from './plugin-failure-identify'
+import { createPluginRecoveryController } from './plugin-recovery-controller'
+import { pluginRetryMessages } from './plugin-retry-messages'
+import { isThirdPartyPackageName } from '../recovery/plugin-recovery'
 import { runStartupRecovery } from './startup-recovery-session'
+import { createStartupRecoveryGate, presentWebBootFailure } from './startup-recovery-gate'
 import { OperationJournal } from './operation-journal'
 import { pluginOperationDirectory } from './plugin-operations'
 import { pruneCrashReports, RendererConsoleTail, writeCrashReport, type CrashReportSource } from './crash-report'
@@ -94,7 +106,8 @@ import { runSafeModeManager } from './safe-mode-manager'
 import { DESKTOP_IPC, PLATFORM_IPC, SCHEME, assertDesktopSender } from './window/ipc'
 import { DesktopPlatformView, platformBounds } from './window/platform-view'
 import { MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, WindowStateManager } from './window/window-state'
-import { authenticateWebHost, dispatchAppDocument, removeLegacyHostCookies } from './window/web-document'
+import { dispatchAppDocument, removeLegacyHostCookies } from './window/web-document'
+import { LOOPBACK_SOCKET_FILTER, loopbackSocketHeaderPatch } from './window/loopback-socket-headers'
 import { desktopFileUrl } from '../desktop-navigation'
 import {
   applyPersistedGpuFallback,
@@ -104,6 +117,9 @@ import {
   handleDesktopHostFailure,
   type PageRecovery
 } from './stability-session'
+import { installStdioErrorGuard } from './stdio-error-guard'
+
+installStdioErrorGuard()
 
 protocol.registerSchemesAsPrivileged([{
   scheme: SCHEME,
@@ -167,6 +183,8 @@ let readGpuExitContext: () => GpuExitContext = () => emptyGpuExitContext()
 let reportStartupFailure: (error: unknown) => void = () => {}
 
 let quitting = false
+let skipQuitConfirmation = false
+let sessionEnding = false
 let pageRecovery: PageRecovery | undefined
 let windowState: WindowStateManager | undefined
 let windowsTray: Tray | undefined
@@ -287,11 +305,13 @@ function officeEnvironment(primaryRuntime: string): Record<string, string> {
 }
 
 function restartInSafeMode(): void {
+  skipQuitConfirmation = true
   app.relaunch({ args: relaunchArguments(clearNativeLocaleAttempt(process.argv)) })
   app.quit()
 }
 
 function exitSafeMode(): void {
+  skipQuitConfirmation = true
   delete process.env.DSH_DESKTOP_SAFE_MODE
   app.relaunch({ args: normalRelaunchArguments(clearNativeLocaleAttempt(process.argv)) })
   app.quit()
@@ -340,7 +360,7 @@ function createWindow(
       webSecurity: true,
       devTools: true,
       webviewTag: true,
-      additionalArguments: [...extraArguments]
+      additionalArguments: [...extraArguments, `--dsh-product-name=${encodeURIComponent(app.getName())}`]
     }
   })
   if (process.platform === 'darwin') {
@@ -402,33 +422,68 @@ function createWindow(
   return window
 }
 
+let desktopDialog: DesktopDialogView | undefined
+
 async function presentAbout(window: BrowserWindow, locale: HarnessLocale): Promise<void> {
+  if (window.isDestroyed()) return
   const desktopVersion = app.getVersion()
   const harnessVersion = bundledHarnessVersion(app.getAppPath())
-  if (aboutUsesPage(window.webContents.getURL(), SCHEME)) {
-    window.webContents.send('desktop:show-about', {
-      desktopVersion,
-      harnessVersion,
-      locale
-    })
-    return
+  const info = { desktopVersion, harnessVersion, locale }
+  if (desktopDialog !== undefined) {
+    try {
+      await desktopDialog.showAbout(info)
+      return
+    } catch (error) {
+      console.error('[desktop-dialog] unable to present About', error)
+      desktopDialog.dismiss()
+    }
   }
+  if (window.isDestroyed()) return
   const result = await dialog.showMessageBox(window, {
     type: 'info',
     title: app.name,
-    message: updateText(locale, 'about').replace('DSH Desktop', app.name),
-    detail: aboutDetail(desktopVersion, harnessVersion, locale),
+    message: updateText(locale, 'about', { app: app.getName() }),
+    detail: aboutDetail(desktopVersion, harnessVersion, locale, app.getName()),
     buttons: [updateText(locale, 'checkForUpdates'), updateText(locale, 'close')],
     defaultId: 1,
     cancelId: 1,
     noLink: true
   })
-  if (result.response === 0) await checkForUpdates(true)
+  if (result.response === 0) await presentUpdateCheck(window, locale)
+}
+
+async function presentUpdateCheck(window: BrowserWindow, locale: HarnessLocale): Promise<void> {
+  if (window.isDestroyed()) return
+  if (desktopDialog !== undefined) {
+    for (;;) {
+      if (window.isDestroyed()) return
+      try {
+        await desktopDialog.showUpdate()
+        break
+      } catch (error) {
+        console.error('[desktop-dialog] unable to present update check', error)
+        desktopDialog.dismiss()
+        if (window.isDestroyed()) return
+        const result = await dialog.showMessageBox(window, {
+          type: 'error',
+          message: updateText(locale, 'updateDialogUnavailable'),
+          buttons: [updateText(locale, 'retry'), updateText(locale, 'close')],
+          defaultId: 0,
+          cancelId: 1,
+          noLink: true
+        })
+        if (result.response !== 0) return
+      }
+    }
+  }
+  if (window.isDestroyed()) return
+  await checkForUpdates(true)
+  if (!window.isDestroyed() && desktopDialog?.isOpen() === true) publishUpdateStatus(window.webContents)
 }
 
 async function showSplash(window: BrowserWindow, pagePath: string): Promise<void> {
   if (window.isDestroyed()) return
-  if (!isSplashPageUrl(window.webContents.getURL(), pagePath) && !await loadDesktopPage(window, pathToFileURL(pagePath).href)) return
+  if (!isSplashPageUrl(window.webContents.getURL(), pagePath) && !await loadDesktopPage(window, desktopFileUrl(pagePath, { productName: app.getName() }))) return
   if (window.isDestroyed()) return
   windowState?.restoreMaximized(window)
   window.show()
@@ -438,6 +493,10 @@ async function loadDesktopPage(window: BrowserWindow, url: string): Promise<bool
   windowState?.captureApplicationZoom()
   try {
     if (pageRecovery === undefined) {
+      if (url.startsWith(`${SCHEME}://`)) {
+        console.error(`[desktop] application navigation unavailable before recovery attachment: ${url}`)
+        return false
+      }
       await window.loadURL(url)
       return !window.isDestroyed()
     }
@@ -456,6 +515,7 @@ function askWebImport(
 ): Promise<WebImportChoice | undefined> {
   const state = buildWebImportViewModel({
     locale: app.getLocale().toLowerCase().startsWith('zh') ? 'zh' : 'en',
+    productName: app.getName(),
     preview,
     notice
   })
@@ -536,13 +596,7 @@ async function main(): Promise<void> {
   const crashUpload = createCrashUpload({
     diagnostics: () => desktopDiagnostics,
     flushLog: () => harnessLog.flush(),
-    pluginNames: async (message, diagnostic) => {
-      const installed = await listInstalledProfilePlugins(harnessHome(), crashUploadProfile(safeMode)).catch((error: unknown) => {
-        console.error(error)
-        return []
-      })
-      return startupRecoveryTargets(message, installed, diagnostic)
-    },
+    pluginNames: async failure => (await recovery.identify(failure)).plugins.filter(isThirdPartyPackageName),
     preserveFailureLog: diagnostic => {
       harnessLog.finishProcessOutput()
       if (diagnostic.length > 0) harnessLog.noteHostDiagnostic(diagnostic)
@@ -598,6 +652,17 @@ async function main(): Promise<void> {
   registerUpdateHandlers({ locale: () => menuLocale })
   let shortcuts: DesktopShortcutController | undefined
   const dshHome = harnessHome()
+  const recovery = createPluginRecoveryController(dshHome, safeMode, bundledHarnessVersion(app.getAppPath()) ?? app.getVersion())
+  const applySavedDesktopTheme = async (): Promise<void> => {
+    try {
+      const preference = await savedDesktopThemePreference(dshHome, safeMode ? SAFE_MODE_PROFILE : 'desktop')
+      if (preference !== undefined) nativeTheme.themeSource = preference
+    } catch (error) {
+      // Appearance is optional; the page can still publish its own choice later.
+      console.warn('[desktop-theme] unable to read the saved appearance; continuing', error)
+    }
+  }
+  await applySavedDesktopTheme()
   menuLocale = await savedDesktopMenuLocale(dshHome, safeMode, reportedLocale)
   const refreshApplicationMenu = (): void => {
     if (usesDesktopCaption(process.platform)) {
@@ -609,7 +674,11 @@ async function main(): Promise<void> {
           ? {}
           : { restartSafeMode: () => { restartInSafeMode() } }),
         showHarnessLog: () => { shell.showItemInFolder(join(app.getPath('logs'), 'harness.log')) },
-        checkForUpdates: () => { void checkForUpdates(true).catch((error: unknown) => { console.error(error) }) },
+        checkForUpdates: () => {
+          const target = desktopWindow
+          if (target === undefined || target.isDestroyed()) return
+          void presentUpdateCheck(target, menuLocale).catch((error: unknown) => { console.error(error) })
+        },
         quit: () => { app.quit() }
       })
       Menu.setApplicationMenu(Menu.buildFromTemplate(template as MenuItemConstructorOptions[]))
@@ -629,7 +698,9 @@ async function main(): Promise<void> {
         void presentAbout(target, menuLocale).catch((error: unknown) => { console.error(error) })
       },
       checkForUpdates: () => {
-        void checkForUpdates(true).catch((error: unknown) => { console.error(error) })
+        const target = desktopWindow
+        if (target === undefined || target.isDestroyed()) return
+        void presentUpdateCheck(target, menuLocale).catch((error: unknown) => { console.error(error) })
       },
       restart: () => { void restartDesktop() },
       ...(safeMode
@@ -652,7 +723,34 @@ async function main(): Promise<void> {
   const splashPage = packagedPagePath('splash.html')
   let mainWindow: BrowserWindow | undefined
   const window = createWindow(preload, importPage, splashPage, safeMode ? [SAFE_MODE_RENDERER_FLAG] : [])
+  window.webContents.on('console-message', details => {
+    if (details.frame === window.webContents.mainFrame && details.frame.url.startsWith(`${SCHEME}://app/`)) {
+      harnessLog.notePluginWarning(details.level, details.message)
+    }
+  })
   desktopWindow = window
+  trustUpdateContents(window.webContents)
+  initializeUpdateManager()
+  desktopDialog = new DesktopDialogView(window, {
+    pagePath: packagedPagePath('desktop-dialog.html'),
+    preloadPath: fileURLToPath(new URL('../preload/desktop-dialog.cjs', import.meta.url)),
+    productName: app.getName(),
+    noticeReady: () => !safeMode && aboutUsesPage(window.webContents.getURL(), SCHEME),
+    onVisibility: open => {
+      if (!window.isDestroyed()) window.webContents.send('desktop:dialog-visibility', open)
+    }
+  })
+  const stopOpenUpdateDialog = bindMainWindowOpenUpdateDialog(window, () => {
+    void desktopDialog?.showUpdate().catch((error: unknown) => {
+      console.error('[desktop-dialog] unable to present update details', error)
+      desktopDialog?.dismiss()
+    })
+  })
+  window.once('closed', () => {
+    stopOpenUpdateDialog()
+    desktopDialog?.dispose()
+    desktopDialog = undefined
+  })
   let stopRecoveredHost = async (): Promise<void> => {}
   let releaseRecoveredPage = async (): Promise<void> => {}
   const stability = new DesktopStability({
@@ -669,6 +767,7 @@ async function main(): Promise<void> {
     showMessageBox: options => window.isDestroyed() ? dialog.showMessageBox(options) : dialog.showMessageBox(window, options),
     flushDiagnostics: async () => { await activeOperationJournal?.drain(500) },
     relaunch: () => {
+      skipQuitConfirmation = true
       crashUpload.markCleanExit()
       app.relaunch({ args: clearNativeLocaleAttempt(process.argv).slice(1) })
     },
@@ -681,7 +780,10 @@ async function main(): Promise<void> {
   })
   readGpuExitContext = () => stability.processRecovery.exitContext
   stability.attachProcessWatch(app)
+  if (process.platform !== 'win32') powerMonitor.on('shutdown', () => { sessionEnding = true })
+  window.on('query-session-end', () => { sessionEnding = true })
   window.on('session-end', () => {
+    sessionEnding = true
     crashUpload.markCleanExit()
     windowState?.flushSync()
   })
@@ -754,6 +856,19 @@ async function main(): Promise<void> {
     if (imported !== 'not-offered') await showSplash(window, splashPage)
   }
   await migrateWebProfile(dshHome)
+  if (!safeMode) {
+    try {
+      await restoreLegacyModelLists(dshHome, (line) => console.warn(line))
+    } catch {
+      console.warn('[model-list] unable to restore saved models; continuing')
+    }
+    try {
+      await inheritMissingDesktopTheme(dshHome)
+    } catch (error) {
+      console.warn('[desktop-theme] unable to keep the saved appearance; continuing', error)
+    }
+  }
+  await applySavedDesktopTheme()
   const productPatch = await writeDesktopProductPatch(dshHome, safeMode ? 'safe' : 'desktop', readDesktopPackageMetadata(), {
     skipBlockingHmr: skipBlockingWindowsDevHmr(app.isPackaged, process.platform)
   })
@@ -762,13 +877,20 @@ async function main(): Promise<void> {
   const desktopStorage = new DesktopStorageManager(projectDir, {
     onError: (error, context) => { console.error(`[desktop-storage] ${context}:`, error) }
   })
-  if (!safeMode) await prepareGenerationsForLaunch(dshHome, line => { console.error(line) }, 'desktop')
   flushOnClose = () => { desktopStorage.flushSync() }
   const runtimeDir = app.getAppPath()
   const hostEntry = fileURLToPath(new URL('./host.js', import.meta.url))
   const frontend = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-web-frontend', 'dist')
   attachDesktopStorage(ipcMain, desktopStorage, () => mainWindow?.webContents)
-  const bootSession = new DesktopBootSession()
+  const bootSession = new DesktopBootSession({ log: line => harnessLog.note(line) })
+  const desktopDocuments = new Map<number, string>()
+  const documentIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+  window.webContents.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace && url.startsWith(`${SCHEME}://`)) {
+      desktopDocuments.delete(window.webContents.id)
+    }
+  })
+  window.webContents.once('destroyed', () => { desktopDocuments.delete(window.webContents.id) })
   bootSession.suspend()
   function hostUrl(): string | undefined {
     return bootSession.ready?.url
@@ -800,31 +922,44 @@ async function main(): Promise<void> {
     app.getVersion(),
     () => false
   )
-  let startupRecoveryOpen = false
-  async function presentStartupRecovery(owner: BrowserWindow, error: unknown): Promise<boolean> {
-    const message = redactFatalText(error instanceof Error && error.message.length > 0 ? error.message : 'Desktop host failed')
+  let skipEnvironmentJson = '[]'
+  let skipThirdPartyThisLaunch = false
+  function notifyFailures(rows: readonly PluginStartupFailure[]): void {
+    if (!window.isDestroyed()) window.webContents.send(DESKTOP_IPC.pluginFailuresChanged, rows)
+  }
+  async function presentStartupRecovery(
+    owner: BrowserWindow,
+    error: unknown,
+    extraFailures: readonly PluginStartupFailure[] = []
+  ): Promise<boolean> {
     try {
       await recordFatalFailure(dshHome, error)
     } catch (failure) {
       console.error(failure)
     }
-    const diagnostic = error instanceof DesktopHostFatalError ? error.diagnostic ?? '' : ''
-    const plugins = startupRecoveryTargets(message, await listInstalledProfilePlugins(dshHome, DESKTOP_PROFILE), diagnostic)
+    const { plugins, certain, message, diagnostic } = await recovery.identify(error, extraFailures)
     harnessLog.note(`[desktop] plugin recovery detection: ${plugins.length > 0 ? plugins.join(', ') : 'unresolved'}`)
-    if (plugins.length === 0 || owner.isDestroyed()) return false
+    if (owner.isDestroyed()) return false
     await persistCrashReport(error, 'host')
     const locale = legacyLocale(menuLocale)
     const shownMessage = message.length > 4_000 ? `${message.slice(0, 4_000)}\n…` : message
+    const unknownNotice = plugins.length === 0
+      ? (locale === 'zh' ? '暂时无法确定启动失败的原因。' : 'The cause of this startup failure could not be identified.')
+      : certain
+        ? undefined
+        : (locale === 'zh' ? `以下插件可能相关，请确认后再停用：${plugins.join('、')}` : `These plugins may be related. Confirm before disabling them: ${plugins.join(', ')}`)
     let roundQuitting = false
     owner.show()
     await runStartupRecovery({
       dshHome,
       profile: DESKTOP_PROFILE,
       message: shownMessage,
+      productName: app.getName(),
       plugins,
       launchDirectory: projectDir,
       locale,
       logs: [shownMessage, diagnostic].filter(line => line.length > 0),
+      ...(unknownNotice === undefined ? {} : { notice: unknownNotice }),
       loadPlan: () => loadStartupRecoveryPlan({
         dshHome,
         profile: DESKTOP_PROFILE,
@@ -872,23 +1007,31 @@ async function main(): Promise<void> {
           cancel()
         }
         if (!owner.isDestroyed()) owner.on('closed', onClose)
-        app.on('before-quit', onQuit)
+        app.on('will-quit', onQuit)
         return () => {
           if (recoveryReceiver === receiver) recoveryReceiver = undefined
           if (!owner.isDestroyed()) owner.removeListener('closed', onClose)
-          app.removeListener('before-quit', onQuit)
+          app.removeListener('will-quit', onQuit)
         }
       },
       relaunch: () => {
+        skipQuitConfirmation = true
         app.relaunch({ args: normalRelaunchArguments(clearNativeLocaleAttempt(process.argv)) })
         app.quit()
       },
       quit: () => { app.quit() },
+      enterSafeMode: restartInSafeMode,
+      skippedAllThirdParty: skipThirdPartyThisLaunch,
+      skippedPackages: recovery.skippedPackages,
       openLog: () => { void shell.openPath(join(dshHome, FATAL_REPORT_NAME)) },
+      skipThirdPartyThisLaunch: async () => {
+        await writeFile(join(dshHome, 'desktop-skip-third-party-once'), '1\n')
+      },
       isQuitting: () => quitting || roundQuitting
     })
     return true
   }
+  const presentStartupRecoveryOnce = createStartupRecoveryGate(presentStartupRecovery)
   void pruneCrashReports(app.getPath('logs'))
   const operationJournal = new OperationJournal(pluginOperationDirectory(app.getPath('userData')), {
     segmentBytes: 256 * 1024,
@@ -900,6 +1043,25 @@ async function main(): Promise<void> {
   let hostEnvironment: NodeJS.ProcessEnv = process.env
   const harnessRestarts = new HarnessRestartSessions()
   let backend!: DesktopBackendController<{ start: () => Promise<void>, stop: () => Promise<void> }>
+  let hostReady = false
+  function startHost(): Promise<void> {
+    return bootSession.track(backend.start(prepareDesktopHost))
+  }
+  async function retryHost(): Promise<boolean> {
+    try {
+      await startHost()
+    } catch (error: unknown) {
+      // The controller has already queued the new failure. Never present the
+      // first failure over it or navigate with the rejected boot attempt.
+      console.error(error)
+      return false
+    }
+    // Cold start still owns all post-ready work, including the first navigation.
+    if (!hostReady || quitting || window.isDestroyed() || backend.state.phase !== 'ready') return true
+    const current = harnessRestarts.current() ?? harnessRestarts.begin(window.webContents.getURL())
+    if (current !== undefined) await resumeHarnessRestart(harnessRestartSteps(current.id))
+    return true
+  }
   const hostFailures = createHostFailureIntake({
     quitting: () => quitting,
     handle: failure => {
@@ -917,33 +1079,17 @@ async function main(): Promise<void> {
           reveal: path => { shell.showItemInFolder(path) }
         }),
         restartHost: async () => {
-          try {
-            await currentBackend.start(prepareDesktopHost)
-          } catch (error: unknown) {
-            // The failed retry publishes its own error. Do not enqueue it here.
-            console.error(error)
-            return
-          }
-          const current = harnessRestarts.current()
-          if (current === undefined) return
-          await resumeHarnessRestart(harnessRestartSteps(current.id))
+          await retryHost()
         },
         finishRestart: () => {
           const current = harnessRestarts.current()
           if (current !== undefined) harnessRestarts.end(current.id)
         },
-        presentPluginRecovery: async current => {
-          if (startupRecoveryOpen) return true
-          startupRecoveryOpen = true
-          try {
-            const presented = await presentStartupRecovery(window, current)
-            if (!presented) startupRecoveryOpen = false
-            return presented
-          } catch (error: unknown) {
-            startupRecoveryOpen = false
-            throw error
-          }
-        },
+        tryAutoRestart: current => recovery.tryRestart(current, () => !quitting && !window.isDestroyed(), plugin => {
+          harnessLog.note(`[desktop] skipping crashed plugin ${plugin} and restarting once`)
+          return retryHost()
+        }),
+        presentPluginRecovery: current => presentStartupRecoveryOnce(window, current),
         reportFatal: current => reportFatal(current)
       })
     },
@@ -966,8 +1112,10 @@ async function main(): Promise<void> {
       environment: {
         ...hostEnvironment,
         ...(safeMode ? {} : readDesktopProductEnvironment()),
+        DSH_DESKTOP_PRODUCT_NAME: app.getName(),
         DSH_CLIENT_VERSION: app.getVersion(),
         DSH_DESKTOP_PATCH_FILE: productPatch,
+        DSH_DESKTOP_SKIP_PLUGINS: safeMode ? '[]' : skipEnvironmentJson,
         ...(safeMode ? {} : officeEnvironment(primaryRuntime))
       },
       hideConsoleBootstrapPath: packagedPagePath('windows-hide-console-import.mjs'),
@@ -978,7 +1126,16 @@ async function main(): Promise<void> {
         harnessLog.finishProcessOutput()
         harnessLog.note(`[node] Harness process exited (code ${String(code)}, signal ${String(signal)})`)
       },
-      onPluginOperation: record => { operationJournal.enqueue(JSON.stringify(record)) }
+      onPluginOperation: record => {
+        operationJournal.enqueue(JSON.stringify(record))
+        const op = record.operation
+        if (desktopHost === host && op.phase === 'settled' && op.desktopUninstalled && op.target) {
+          void recovery.uninstalled(op.target)
+        }
+      },
+      onPluginStatus: (failures, recovered) => {
+        if (desktopHost === host && !quitting) void recovery.publish(failures, recovered, notifyFailures).catch((error: unknown) => { console.error(error) })
+      }
     })
     desktopHost = host
     return {
@@ -989,17 +1146,23 @@ async function main(): Promise<void> {
         harnessLog.note(`[desktop] profile ${safeMode ? SAFE_MODE_PROFILE : 'desktop'}`)
         harnessLog.note(`[desktop] patch ${productPatch}`)
         const generation = bootSession.capture()
+        recovery.starting()
         const ready = await host.start()
+        await recovery.publish(ready.pluginFailures ?? [], ready.pluginActivations ?? [], notifyFailures)
         if (ready.injections === undefined) throw new Error('Desktop Host did not provide boot injections')
-        const cookie = await authenticateWebHost(ready.url)
+        const cookie = await host.readyCookie()
         void removeLegacyHostCookies(session.defaultSession.cookies, ready.url)
           .catch((error: unknown) => { console.error('desktop: legacy Host cookie cleanup failed', error) })
-        bootSession.publish(generation, { url: ready.url, injections: ready.injections, cookie })
+        bootSession.publish(generation, {
+          url: ready.url, injections: ready.injections, cookie,
+          refreshInjections: () => host.refreshBootInjections()
+        })
       },
       stop: () => host.stop()
     }
   }, state => {
     retainDesktopBoot(bootSession, state.phase)
+    if (state.phase !== 'ready') recovery.invalidate()
     if (state.phase === 'ready') {
       crashUpload.hostReady()
       harnessLog.note('[desktop] Harness is ready')
@@ -1016,16 +1179,80 @@ async function main(): Promise<void> {
     return window
   }, (address, signal) => desktopHost?.resolveDragResource(address, signal) ?? Promise.resolve(null))
   crashUpload.startSending()
+  const createQuitConfirmation = (): DesktopQuitConfirmation => new DesktopQuitConfirmation({
+    locale: () => menuLocale,
+    inspect: () => {
+      if (desktopHost === undefined && backend.state.phase !== 'starting') return undefined
+      if (backend.state.phase !== 'ready' || desktopHost === undefined) {
+        return Promise.reject(new Error('Desktop Host task status is unavailable'))
+      }
+      return desktopHost.inspectQuit()
+    },
+    show: options => window.isDestroyed() ? dialog.showMessageBox(options) : dialog.showMessageBox(window, options),
+    focus: showMainWindow
+  })
+  let quitConfirmation = createQuitConfirmation()
+  let installingUpdate = false
+  if (app.isPackaged) {
+    startUpdateManager({
+      canCheckAutomatically: () => hostReady && !quitting && !safeMode,
+      prepareToInstall: async () => {
+        crashUpload.markCleanExit()
+        quitConfirmation.dispose()
+        quitting = true
+        await backend.stop()
+        const bundle = appBundlePathFromExecutable(process.execPath)
+        if (bundle !== undefined) {
+          const result = await quarantineAppBundleLaunchAgents({
+            dshHome,
+            appBundlePath: bundle,
+            log: message => { console.info(message) }
+          })
+          if (result.failures.length > 0) {
+            throw new Error('Unable to stop background services before replacing DSH Desktop.')
+          }
+        }
+        installingUpdate = true
+      },
+      installFailed: async () => {
+        installingUpdate = false
+        quitting = false
+        quitConfirmation = createQuitConfirmation()
+        await dialog.showMessageBox({
+          type: 'error',
+          message: desktopDailyText(menuLocale, 'appInstallFailed'),
+          buttons: [updateText(menuLocale, 'ok')]
+        })
+      }
+    })
+  }
   let productWindowAttached = false
   async function prepareDesktopHost(): Promise<void> {
+    // Consume the one-shot request even if Profile preparation itself fails.
+    if (!safeMode) {
+      try {
+        await readFile(join(dshHome, 'desktop-skip-third-party-once'), 'utf8')
+        skipThirdPartyThisLaunch = true
+        await unlink(join(dshHome, 'desktop-skip-third-party-once'))
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.error(error)
+      }
+    }
     const result = await loginShell
     hostEnvironment = result.environment
+    await prepareDesktopProfileForHost({
+      dshHome, runtimeDir, safeMode,
+      note: line => { console.error(line); harnessLog.note(line) }
+    })
     if (!safeMode) {
       await startDesktopProduct({ userDataPath: app.getPath('userData'), dshHome, safeMode, version: app.getVersion() })
       if (!productWindowAttached) {
         productWindowAttached = true
         attachDesktopProductWindow(window, {
-          checkForUpdates: async () => { await checkForUpdates(true) },
+          checkForUpdates: async () => { await presentUpdateCheck(window, menuLocale) },
+          showAbout: async () => { await presentAbout(window, menuLocale) },
+          dismissDesktopDialog: () => { desktopDialog?.dismiss() },
+          restackDesktopDialog: () => { desktopDialog?.restack() },
           showLogs: async () => { shell.showItemInFolder(join(app.getPath('logs'), 'harness.log')) },
           restartInSafeMode: () => { restartInSafeMode() }
         })
@@ -1034,9 +1261,9 @@ async function main(): Promise<void> {
     if (result.failures.length > 0) {
       console.error(`[desktop] login shell: ${result.failures.map(item => `${item.shell} (${item.reason})`).join('; ')}`)
     }
+    skipEnvironmentJson = await recovery.prepare(skipThirdPartyThisLaunch)
   }
-  const startup = backend.start(prepareDesktopHost)
-  bootSession.track(startup)
+  const startup = startHost()
   installDesktopProtocol(name => packagedPagePath(name))
   protocol.handle(SCHEME, request => dispatchAppDocument(request, bootSession.documentTarget(frontend)))
   const assertMain = (event: IpcMainInvokeEvent): BrowserWindow => {
@@ -1046,6 +1273,21 @@ async function main(): Promise<void> {
       throw new Error('dsh desktop: rejected IPC from an unowned renderer')
     }
     return mainWindow
+  }
+  function assertDocument(event: Electron.IpcMainInvokeEvent, documentId: unknown, allowRegister = false): string {
+    assertMain(event)
+    if (typeof documentId !== 'string' || !documentIdPattern.test(documentId)) throw new Error('dsh desktop: invalid document id')
+    const webContentsId = event.sender.id
+    const existing = desktopDocuments.get(webContentsId)
+    if (existing !== undefined && existing !== documentId) throw new Error('dsh desktop: document id mismatch')
+    if (allowRegister) {
+      for (const [id, bound] of desktopDocuments) {
+        if (id !== webContentsId && bound === documentId) throw new Error('dsh desktop: document id is already bound')
+      }
+      desktopDocuments.set(webContentsId, documentId)
+    }
+    if (desktopDocuments.get(webContentsId) !== documentId) throw new Error('dsh desktop: document is not registered')
+    return documentId
   }
   const iconPath = existsSync(packagedPagePath('app-icon.png')) ? packagedPagePath('app-icon.png') : undefined
   const brandLogos = desktopBrandLogoPaths([runtimeDir, primaryRuntime])
@@ -1082,6 +1324,9 @@ async function main(): Promise<void> {
     if (!window.isDestroyed()) {
       window.webContents.send('desktop:ui-locale', menuLocale)
       window.webContents.send('updates:status-changed', getUpdateStatus())
+      desktopDialog?.contents()?.send('desktop:ui-locale', menuLocale)
+      const dialogContents = desktopDialog?.contents()
+      if (dialogContents !== undefined) publishUpdateStatus(dialogContents)
     }
   })
   ipcMain.handle(DESKTOP_IPC.directoryPick, async event => {
@@ -1093,7 +1338,7 @@ async function main(): Promise<void> {
       locale, target: target ?? active,
       nativeLocale, native: process.platform === 'darwin',
       confirmRestart: () => confirmNativeLocaleRestart({
-        locale,
+        locale, appName: app.name,
         confirm: async prompt => {
           const choice = await dialog.showMessageBox(window, {
             type: 'info', ...prompt, defaultId: 0, cancelId: 0, noLink: true
@@ -1112,6 +1357,7 @@ async function main(): Promise<void> {
           })
         },
         restart: () => {
+          skipQuitConfirmation = true
           app.relaunch({ args: nativeLocaleRelaunchArguments(process.argv, locale) })
           app.quit()
         }
@@ -1133,6 +1379,7 @@ async function main(): Promise<void> {
     // Constructed before startDesktopProduct. Resolve the extension when the
     // bridge starts, after the product runtime exists.
     product: () => readDesktopProductMobileExtension(),
+    productName: app.getName(),
     harnessUrl: () => loopbackHarnessOrigin(hostUrl()),
     harnessCookie: () => hostSessionCookie(hostCookie()),
     locale: () => legacyLocale(menuLocale),
@@ -1142,6 +1389,8 @@ async function main(): Promise<void> {
     forceCloudflareFailure: process.env.DSH_TUNNEL_FORCE_PINGGY === '1',
     tunnelLog: message => { console.warn(message) },
     port: desktopMobilePort(app.isPackaged && !desktopDevelopmentBuild()),
+    // Two desktop apps can pair at once. The bridge still tries this port first.
+    fallbackOnAddressInUse: true,
     onReconnectRequested: () => {
       void openMobilePairing('reconnect').catch((error: unknown) => { console.error(error) })
     },
@@ -1183,9 +1432,14 @@ async function main(): Promise<void> {
     mobileWindow = opened
   }
   if (mobileBridge !== undefined) {
-    ipcMain.handle(DESKTOP_IPC.mobileOpen, event => {
+    ipcMain.handle(DESKTOP_IPC.mobileOpen, async event => {
       assertMain(event)
-      return openMobilePairing()
+      try {
+        await openMobilePairing()
+      } catch (error: unknown) {
+        console.error(error)
+        return mobileOpenFailure(error, menuLocale)
+      }
     })
     ipcMain.handle(DESKTOP_IPC.mobileStatus, event => {
       assertMain(event)
@@ -1246,7 +1500,7 @@ async function main(): Promise<void> {
   ipcMain.handle(DESKTOP_IPC.repairOpen, event => {
     assertMain(event)
     const locale = legacyLocale(menuLocale)
-    return openRepairAgent(sidebarRepairPrompt(locale), true)
+    return openRepairAgent(sidebarRepairPrompt(locale, harnessLog.pluginDiagnostics()), true)
   })
   ipcMain.handle(DESKTOP_IPC.repairDraftGet, (event, sessionId: unknown) => {
     assertMain(event)
@@ -1256,9 +1510,68 @@ async function main(): Promise<void> {
     assertMain(event)
     return { ok: typeof sessionId === 'string' && typeof token === 'string' && repairDrafts.acknowledge(sessionId, token) }
   })
-  ipcMain.handle(DESKTOP_IPC.boot, async event => {
+  ipcMain.handle(DESKTOP_IPC.boot, async (event, documentId: unknown) => {
+    const currentDocumentId = assertDocument(event, documentId)
+    const generation = bootSession.capture()
+    return bootSession.readBoot(currentDocumentId, () => desktopDocuments.get(event.sender.id) === currentDocumentId)
+      .then(payload => ({ ...payload, generation }))
+  })
+  ipcMain.handle(DESKTOP_IPC.bootDocument, (event, documentId: unknown) => {
+    assertDocument(event, documentId, true)
+    return { ok: true }
+  })
+  ipcMain.handle(DESKTOP_IPC.pluginFailures, event => {
     assertDesktopSender(event, ['app'])
-    return bootSession.readBoot()
+    return recovery.failures
+  })
+  ipcMain.handle(DESKTOP_IPC.enterWorkspace, async (event, generation: unknown, documentId: unknown) => {
+    assertDocument(event, documentId)
+    if (generation !== bootSession.capture() || !bootSession.ready || quitting) return { ok: false }
+    return { ok: await recovery.enterWorkspace() }
+  })
+  ipcMain.handle(DESKTOP_IPC.pluginOpenLog, event => {
+    assertDesktopSender(event, ['app'])
+    shell.showItemInFolder(join(app.getPath('logs'), 'harness.log'))
+    return { ok: true }
+  })
+  ipcMain.handle(DESKTOP_IPC.pluginRetry, async (event, packageName: unknown, version: unknown, entryId: unknown) => {
+    assertMain(event)
+    if (typeof packageName !== 'string' || typeof version !== 'string' || !version
+      || (entryId !== undefined && (typeof entryId !== 'string' || !entryId))) return { ok: false }
+    const result = await recovery.retry(packageName, version, entryId, async () => {
+      const text = pluginRetryMessages(menuLocale, packageName)
+      const choice = await dialog.showMessageBox(window, {
+        type: 'question', message: text.question, detail: text.risk,
+        buttons: [text.retry, text.cancel], defaultId: 1, cancelId: 1, noLink: true
+      })
+      return choice.response === 0
+    })
+    if (result === 'cancelled') return { ok: false, cancelled: true }
+    if (result === 'stale') return { ok: false }
+    if (result === 'failed') {
+      const text = pluginRetryMessages(menuLocale, packageName)
+      await dialog.showMessageBox(window, {
+        type: 'warning',
+        message: text.failed, detail: text.failureDetail, buttons: [text.close]
+      })
+      return { ok: false }
+    }
+    const inspection = desktopHost === undefined ? 'unknown' as const : await desktopHost.inspectQuit().catch(() => 'unknown' as const)
+    const busy = inspection === 'unknown' || inspection.activeTasks || inspection.scheduledTasks
+    const text = pluginRetryMessages(menuLocale, packageName)
+    const choice = await dialog.showMessageBox(window, {
+      type: busy ? 'warning' : 'question',
+      message: text.saved, detail: busy ? text.busy : text.when,
+      buttons: [text.restart, text.later],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true
+    })
+    if (choice.response === 0) {
+      const restarted = await restartDesktop()
+      return restarted ? { ok: true } : { ok: false, retrySaved: true }
+    }
+    return { ok: true }
   })
   restartDesktop = async () => {
     if (quitting || window.isDestroyed()) return false
@@ -1283,17 +1596,9 @@ async function main(): Promise<void> {
       blocked: () => stability.blocksNavigation(),
       showWaiting: showHarnessRestartWaiting,
       stop: () => backend.stop(),
-      // Issue #912: the "restart Harness" entry point must apply the pending
-      // generation changes its banner announces. The projection runs while the
-      // host is stopped (generation removals are unsafe under a running host) and
-      // is skipped in safe mode, matching the launch-time projection.
-      prepareStart: () => {
-        if (safeMode) return Promise.resolve()
-        return prepareGenerationsForLaunch(dshHome, line => {
-          console.error(line)
-          harnessLog.note(line)
-        }, 'desktop')
-      },
+      // Core repair and projection share the backend start preparation.
+      // Repair failures must reject startup instead of continuing through this hook.
+      prepareStart: () => Promise.resolve(),
       reportPrepareStartFailure: error => {
         console.error('[harness-restart] prepareStart failed', error)
         const detail = error instanceof Error ? error.message : String(error)
@@ -1301,7 +1606,7 @@ async function main(): Promise<void> {
       },
       start: async () => {
         try {
-          await backend.start(prepareDesktopHost)
+          await startHost()
         } catch (error: unknown) {
           console.error(error)
           throw error
@@ -1325,7 +1630,7 @@ async function main(): Promise<void> {
       window.show()
       return true
     }
-    const loaded = await loadDesktopPage(window, pathToFileURL(splashPage).href)
+    const loaded = await loadDesktopPage(window, desktopFileUrl(splashPage, { productName: app.getName() }))
     if (!window.isDestroyed()) window.show()
     return loaded
   }
@@ -1355,7 +1660,7 @@ async function main(): Promise<void> {
     const template = windowsMenuTemplate(request.name, menuLocale, zoomFactor, {
       run: command => { void runWindowsCaptionCommand(owner, command).catch((error: unknown) => { console.error(error) }) },
       sendEditingKey: key => { shortcuts?.sendEditingKey(key.keyCode, key.modifiers) }
-    })
+    }, app.name)
     return new Promise<void>(resolve => {
       Menu.buildFromTemplate(template).popup({
         window: owner,
@@ -1373,9 +1678,10 @@ async function main(): Promise<void> {
     if (source !== undefined && themeSource === undefined) {
       throw new Error('The DSH Desktop native theme source must be light, dark or system.')
     }
-    // macOS sidebar material follows the published source. A resolved boolean
-    // would freeze "system". Windows and Linux keep the opaque caption path.
-    if (process.platform === 'darwin' && themeSource !== undefined) nativeTheme.themeSource = themeSource
+    // themeSource drives prefers-color-scheme on every platform. A resolved
+    // boolean would freeze "system". macOS also restyles the sidebar material;
+    // Windows and Linux keep the opaque caption path.
+    if (themeSource !== undefined) nativeTheme.themeSource = themeSource
     if (process.platform === 'darwin') applyMacosWindowBackdrop(owner, isDark)
     if (usesDesktopCaption(process.platform)) {
       owner.setTitleBarOverlay(windowsTitleBarOverlay(isDark))
@@ -1399,7 +1705,7 @@ async function main(): Promise<void> {
         shell.showItemInFolder(join(app.getPath('logs'), 'harness.log'))
         return
       case 'check-for-updates':
-        await checkForUpdates(true)
+        await presentUpdateCheck(owner, menuLocale)
         return
       case 'reload':
         contents.reload()
@@ -1443,13 +1749,19 @@ async function main(): Promise<void> {
       return { ok: true }
     })
   }
-  ipcMain.handle(DESKTOP_IPC.bootFailed, (event, message: unknown) => {
-    assertMain(event)
-    if (typeof message !== 'string' || message.length === 0 || message.length > 4_000) {
+  ipcMain.handle(DESKTOP_IPC.bootFailed, async (event, payload: unknown, documentId: unknown) => {
+    assertDocument(event, documentId)
+    const report = readWebBootFailure(payload)
+    if (report === undefined) {
       throw new Error('dsh desktop: startup failure must be text')
     }
     crashUpload.discardPendingPluginFailure()
-    void reportFatal(new Error(message), 'web-boot')
+    const error = new Error(report.message)
+    await presentWebBootFailure({
+      safeMode,
+      presentRecovery: () => presentStartupRecoveryOnce(window, error, report.failures),
+      reportFatal: () => reportFatal(error, 'web-boot')
+    })
   })
   ipcMain.handle(PLATFORM_IPC.open, (event, page: unknown, bounds: unknown) => {
     const owner = assertMain(event)
@@ -1464,61 +1776,26 @@ async function main(): Promise<void> {
     assertMain(event)
     platformView.close()
   })
-  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['ws://127.0.0.1/*', 'wss://127.0.0.1/*'] }, (details, callback) => {
-    const url = hostUrl()
-    const cookie = hostCookie()
-    if (url === undefined || cookie === undefined || details.webContentsId !== mainWindow?.webContents.id) {
-      callback({})
-      return
-    }
-    const target = new URL(url)
-    const requested = new URL(details.url)
-    if (requested.host !== target.host || requested.protocol !== (target.protocol === 'https:' ? 'wss:' : 'ws:')) {
-      callback({})
-      return
-    }
-    const headers = Object.fromEntries(Object.entries(details.requestHeaders).map(([name, value]) => [name.toLowerCase(), value]))
-    if (headers.origin !== 'dsh-app://app') {
-      callback({ cancel: true })
-      return
-    }
-    callback({ requestHeaders: { ...headers, origin: target.origin, cookie, 'sec-fetch-site': 'same-origin' } })
+  let rewriteLoopbackSockets = true
+  window.once('closed', () => { rewriteLoopbackSockets = false })
+  session.defaultSession.webRequest.onBeforeSendHeaders(LOOPBACK_SOCKET_FILTER, (details, callback) => {
+    callback(loopbackSocketHeaderPatch({
+      hostUrl: hostUrl(),
+      cookie: hostCookie(),
+      requestUrl: details.url,
+      requestHeaders: details.requestHeaders,
+      webContentsId: details.webContentsId,
+      window: rewriteLoopbackSockets ? mainWindow : undefined
+    }))
   })
   focusExistingInstance = showMainWindow
   app.on('activate', () => { showMainWindow() })
-  let hostReady = false
-  if (app.isPackaged) {
-    startUpdateManager({
-      canCheckAutomatically: () => hostReady && !quitting && !safeMode,
-      prepareToInstall: async () => {
-        crashUpload.markCleanExit()
-        quitting = true
-        await backend.stop()
-        const bundle = appBundlePathFromExecutable(process.execPath)
-        if (bundle === undefined) return
-        const result = await quarantineAppBundleLaunchAgents({
-          dshHome,
-          appBundlePath: bundle,
-          log: message => { console.info(message) }
-        })
-        if (result.failures.length > 0) {
-          throw new Error('Unable to stop background services before replacing DSH Desktop.')
-        }
-      },
-      installFailed: async () => {
-        quitting = false
-        await dialog.showMessageBox({
-          type: 'error',
-          message: desktopDailyText(menuLocale, 'appInstallFailed'),
-          buttons: [updateText(menuLocale, 'ok')]
-        })
-      }
-    })
-  }
-  app.on('before-quit', event => {
+  let quitCleanupComplete = false
+  const finishQuit = (): void => {
     if (quitting) return
-    event.preventDefault()
     quitting = true
+    quitConfirmation.dispose()
+    crashUpload.markCleanExit()
     if (windowsTray !== undefined && !windowsTray.isDestroyed()) windowsTray.destroy()
     windowsTray = undefined
     stability.dispose()
@@ -1533,12 +1810,29 @@ async function main(): Promise<void> {
       () => mobileBridge?.stop(),
       () => backend.close(),
       () => disposeDesktopProduct()
-    ]).finally(() => { app.quit() })
+    ]).finally(() => {
+      quitCleanupComplete = true
+      app.quit()
+    })
+  }
+  app.on('before-quit', event => {
+    if (quitting) {
+      if (!quitCleanupComplete && !installingUpdate) event.preventDefault()
+      return
+    }
+    event.preventDefault()
+    if (skipQuitConfirmation || sessionEnding) { finishQuit(); return }
+    void quitConfirmation.confirm().then(approved => {
+      if (approved) finishQuit()
+    }).catch((error: unknown) => { console.error('desktop quit: confirmation failed', error) })
   })
-  // The controller already queued this failure. Do not enqueue or report it again.
-  if (!await continueAfterHostStartup(startup)) return
+  if (!await continueAfterHostStartup(startup, {
+    intake: hostFailures,
+    ready: () => !quitting && !window.isDestroyed() && backend.state.phase === 'ready' && bootSession.ready !== undefined
+  })) return
   hostReady = true
   backendReady = true
+  if (app.isPackaged) startAutomaticUpdateChecks(() => hostReady && !quitting && !safeMode)
   if (hostUrl() === undefined) throw new Error('Desktop Host is unavailable')
   if (mobileBridge !== undefined) {
     void mobileBridge.start().catch((error: unknown) => { console.error(error) })
@@ -1673,10 +1967,26 @@ async function main(): Promise<void> {
     }
   }
   if (safeMode) {
+    const profileMaintenance = new ShellProfileMaintenance({
+      dshHome, runtimeDir,
+      activeProfiles: () => [SAFE_MODE_PROFILE],
+      note: line => { console.info(line); harnessLog.note(line) },
+      packageRuntime: () => {
+        const pnpm = pnpmEntryPath(runtimeDir, existsSync)
+        if (pnpm === undefined) throw new Error('Bundled pnpm is unavailable for Profile maintenance')
+        return {
+          dshHome, nodeExecutablePath: electronNodeExecutable(process.execPath),
+          pnpmEntryPath: pnpm, pnpmRunnerPath: pluginPnpmRunnerPath(runtimeDir),
+          hideConsoleBootstrapPath: packagedPagePath('windows-hide-console-import.mjs'),
+          environment: hostEnvironment
+        }
+      }
+    })
     void runSafeModeManager({
       dshHome,
       profile: DESKTOP_PROFILE,
       locale: app.getLocale().toLowerCase().startsWith('zh') ? 'zh' : 'en',
+      productName: app.getName(),
       theme: nativeTheme.themeSource,
       show: url => {
         if (window.isDestroyed()) return
@@ -1687,6 +1997,37 @@ async function main(): Promise<void> {
       exitSafeMode,
       loadBackups: async () => (await snapshotPluginRemovalLedger(dshHome)).backups,
       loadHealthReports: () => loadDesktopHealthReports(),
+      loadProfiles: async () => {
+        const zh = legacyLocale(menuLocale) === 'zh'
+        const labels = {
+          ready: zh ? '就绪' : 'Ready', 'needs-repair': zh ? '需要维修' : 'Needs repair',
+          busy: zh ? '使用中' : 'In use', skipped: zh ? '已跳过' : 'Skipped',
+          invalid: zh ? '配置无效' : 'Invalid', error: zh ? '检查失败' : 'Inspection failed'
+        }
+        return (await profileMaintenance.inspect()).map(report => ({
+          name: report.name, status: labels[report.status],
+          repairable: report.kind === 'normal' && report.status !== 'busy' && report.status !== 'error',
+          detail: [report.detail,
+            ...report.conflicts.map(issue => issue.packageName + ': ' + issue.installedVersion + ' → ' + issue.bundledVersion + ' (' + issue.reason + ')'),
+            ...(report.missingDependencies.length ? [(zh ? '缺少依赖：' : 'Missing dependencies: ') + report.missingDependencies.join(', ')] : [])
+          ].filter(Boolean).join('\n')
+        }))
+      },
+      repairProfiles: async selection => {
+        const zh = legacyLocale(menuLocale) === 'zh'
+        const names = selection === 'all' ? (zh ? '全部普通 Profile' : 'all normal Profiles') : selection.join(', ')
+        if (!await confirmMaintenance(
+          zh ? '对 ' + names + ' 执行增量依赖修复？现有依赖树和锁文件将保留供 pnpm 更新，可能下载缺失依赖并运行安装脚本。使用中的 Profile 会跳过。'
+            : 'Incrementally repair ' + names + '? The existing tree and lockfile are retained for pnpm updates. Missing dependencies may download and installation scripts may run. Profiles in use are skipped.',
+          zh ? '修复依赖' : 'Repair dependencies'
+        )) return { ok: true, notice: zh ? '已取消，依赖未修改。' : 'Cancelled; dependencies were not changed.' }
+        const results = await profileMaintenance.repair(selection)
+        return {
+          ok: results.every(result => result.status === 'repaired'),
+          notice: results.length ? results.map(result => result.name + ': ' + (result.status === 'repaired' ? (zh ? '依赖复检完成；运行时需退出安全模式后验证' : 'Dependencies checked; runtime validation requires leaving Safe Mode') : (result.detail ?? result.status))).join('\n')
+            : (zh ? '没有可维修的普通 Profile。' : 'No normal Profiles are available for repair.')
+        }
+      },
       upgradePlugins: plugins => upgradeDesktopPlugins(plugins),
       openRecoveryDirectory: () => revealPath(dshHome, app.getLocale().toLowerCase().startsWith('zh')
         ? '已打开 Profile 恢复材料目录。'

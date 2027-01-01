@@ -35,6 +35,10 @@ const PINGGY_TTL_MS = 60 * 60 * 1000
 const MUX_RECONNECT_MS = 500
 const MUX_RECONNECT_CAP_MS = 30_000
 
+function addressInUse(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EADDRINUSE'
+}
+
 /** Gateway stream carrier: one WebSocket multiplexing every logical stream. */
 const REMOTE_STREAM_MUX_PATH = '/api/remote.mux'
 /** Gateway-internal stream delivering forwarded Cordis events. */
@@ -75,7 +79,8 @@ const HARNESS_ENDPOINTS: Record<
   'session.list': { endpoint: 'session/list', args: () => ({ _request: {} }) },
   // The catalog is no longer per-session: it describes what the Host can route
   // to, so it takes no arguments and the page's sessionId is dropped.
-  'session.models': { endpoint: 'session/modelCatalog', args: () => ({}) },
+  // Harness 0.3.0-rc.2 moved this read from session/modelCatalog to models/catalog.
+  'session.models': { endpoint: 'models/catalog', args: () => ({}) },
   'session.selectModel': {
     endpoint: 'session/selectModel',
     args: (payload) => ({ request: payload })
@@ -94,6 +99,7 @@ export interface LanMobileBridgeOptions {
   // A function is resolved once per start, before the bridge listens.
   // That instance serves the run until stop.
   product?: MobileProductExtension | (() => MobileProductExtension | undefined)
+  productName?: string
   harnessUrl(): string | undefined
   /**
    * Session cookie the shell already traded for the launch token.
@@ -106,6 +112,11 @@ export interface LanMobileBridgeOptions {
   brandLogoPaths?: { light: string; dark: string }
   appIconPath?: string
   port?: number
+  /**
+   * When the preferred port is taken, listen once on an ephemeral port.
+   * The shell turns this on. Callers that omit it still fail with EADDRINUSE.
+   */
+  fallbackOnAddressInUse?: boolean
   cloudflaredCacheDir?: string
   cloudflaredPath?: string
   pinggySshPath?: string
@@ -182,6 +193,8 @@ export class LanMobileBridge {
   private remoteMuxTimer?: ReturnType<typeof setTimeout>
   private server?: ReturnType<typeof createServer>
   private port?: number
+  /** One listen shared by the startup path and a click that arrives mid-bind. */
+  private starting?: Promise<LanMobileBridgeSnapshot>
   private pairingToken?: string
   private pairingExpiresAt?: number
   private pairingPinRevealed = false
@@ -226,6 +239,16 @@ export class LanMobileBridge {
   }
 
   async start(): Promise<LanMobileBridgeSnapshot> {
+    if (this.starting) return this.starting
+    this.starting = this.startListening()
+    try {
+      return await this.starting
+    } finally {
+      this.starting = undefined
+    }
+  }
+
+  private async startListening(): Promise<LanMobileBridgeSnapshot> {
     if (this.server) {
       if (!this.pairingTokenValid()) {
         this.rotatePairingToken()
@@ -235,8 +258,38 @@ export class LanMobileBridge {
     }
     const product = this.options.product
     this.activeProduct = typeof product === 'function' ? product() : product
+    // Keep this token if the preferred port is busy and the shell asked for
+    // another port. stop() is only for a listen that will not be retried.
     this.rotatePairingToken()
-    this.server = createServer((request, response) => {
+    const preferred = this.options.port
+    try {
+      await this.listenOn(preferred ?? 0)
+    } catch (error) {
+      const fallback = this.options.fallbackOnAddressInUse === true
+        && typeof preferred === 'number'
+        && preferred !== 0
+        && addressInUse(error)
+      if (!fallback) {
+        await this.stop()
+        throw error
+      }
+      try {
+        await this.listenOn(0)
+      } catch (fallbackError) {
+        await this.stop()
+        throw fallbackError
+      }
+      console.warn(`Phone bridge port ${preferred} is in use; listening on ${this.port}.`)
+    }
+    try { this.detachProduct = this.activeProduct?.attach?.(this.productTransport()) || undefined }
+    catch (error) { await this.stop(); throw error }
+    this.syncConnected()
+    return this.snapshot()
+  }
+
+  /** Bind one server. A failed listen closes only that server. */
+  private listenOn(port: number): Promise<void> {
+    const server = createServer((request, response) => {
       void this.handle(request, response)
         .catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error)
@@ -247,22 +300,32 @@ export class LanMobileBridge {
         // the renderers in step without polling either of them.
         .finally(() => this.syncConnected())
     })
-    try {
-      await new Promise<void>((resolve, reject) => {
-        this.server?.once('error', reject)
-        this.server?.listen(this.options.port ?? 0, '0.0.0.0', resolve)
+    this.server = server
+    return new Promise<void>((resolve, reject) => {
+      let settled = false
+      const fail = (error: unknown) => {
+        if (settled) return
+        settled = true
+        if (this.server === server) {
+          this.server = undefined
+          this.port = undefined
+        }
+        server.closeAllConnections()
+        server.close(() => reject(error))
+      }
+      server.once('error', fail)
+      server.listen(port, '0.0.0.0', () => {
+        if (settled) return
+        const address = server.address()
+        if (address === null || typeof address === 'string') {
+          fail(new Error('Mobile bridge did not receive a TCP port.'))
+          return
+        }
+        settled = true
+        this.port = address.port
+        resolve()
       })
-    } catch (error) {
-      // A failed listen is not a running bridge. Release its state so the next
-      // click retries and preserves the original bind error if still occupied.
-      await this.stop()
-      throw error
-    }
-    this.port = (this.server.address() as AddressInfo).port
-    try { this.detachProduct = this.activeProduct?.attach?.(this.productTransport()) || undefined }
-    catch (error) { await this.stop(); throw error }
-    this.syncConnected()
-    return this.snapshot()
+    })
   }
 
   async stop(): Promise<void> {
@@ -787,6 +850,7 @@ export class LanMobileBridge {
         response,
         renderDesktopPairingPage({
           qrSvg,
+          productName: this.options.productName,
           pairingUrl: snapshot.pairingUrl ?? '',
           expiresAt: snapshot.expiresAt ?? this.now(),
           locale: this.locale(),
@@ -987,7 +1051,7 @@ export class LanMobileBridge {
     if (request.method === 'GET' && url.pathname === '/disconnected') {
       const migrationUrl = this.tunnelMigrationUrl(url, connectionMode)
       if (migrationUrl) return this.redirect(response, migrationUrl)
-      return this.html(response, renderMobileReconnectPage(this.locale(), connectionMode))
+      return this.html(response, renderMobileReconnectPage(this.locale(), connectionMode, { productName: this.options.productName }))
     }
 
     if (request.method === 'GET' && url.pathname === '/reconnect') {
@@ -995,9 +1059,9 @@ export class LanMobileBridge {
       if (migrationUrl) return this.redirect(response, migrationUrl)
       if (connectionMode === 'tunnel') {
         if (this.tunnelPinAcceptsReconnect()) {
-          return this.html(response, renderPairingPinPage(this.locale()))
+          return this.html(response, renderPairingPinPage(this.locale(), this.options.productName))
         }
-        return this.html(response, renderMobileReconnectPage(this.locale(), 'tunnel', { expired: true }))
+        return this.html(response, renderMobileReconnectPage(this.locale(), 'tunnel', { expired: true, productName: this.options.productName }))
       }
       // The phone that was just disconnected still holds its cookie. Restoring
       // that one session does not admit a neighbor who only knows the port.
@@ -1005,7 +1069,7 @@ export class LanMobileBridge {
         return this.redirect(response, '/')
       }
       this.options.onReconnectRequested?.()
-      return this.html(response, renderMobileReconnectPage(this.locale(), 'lan', { resumeUnavailable: true }))
+      return this.html(response, renderMobileReconnectPage(this.locale(), 'lan', { resumeUnavailable: true, productName: this.options.productName }))
     }
 
     if (request.method === 'POST' && url.pathname === '/pair/retry') {
@@ -1047,7 +1111,7 @@ export class LanMobileBridge {
         return
       }
       if (this.tunnelActive) this.pairingPinRevealed = true
-      return this.html(response, renderPairingPinPage(this.locale()))
+      return this.html(response, renderPairingPinPage(this.locale(), this.options.productName))
     }
 
     if (request.method === 'POST' && url.pathname === '/pair/verify') {
@@ -1091,7 +1155,7 @@ export class LanMobileBridge {
         if (request.method === 'GET' && url.pathname === '/') {
           const migrationUrl = this.tunnelMigrationUrl(url, connectionMode)
           if (migrationUrl) return this.redirect(response, migrationUrl)
-          return this.html(response, renderMobileReconnectPage(this.locale(), connectionMode))
+          return this.html(response, renderMobileReconnectPage(this.locale(), connectionMode, { productName: this.options.productName }))
         }
         return this.text(response, 401, 'Pair your phone again.')
       }
@@ -1104,7 +1168,7 @@ export class LanMobileBridge {
       })
     }
     if (request.method === 'GET' && url.pathname === '/') {
-      return this.html(response, this.activeProduct?.renderPage?.(this.locale()) ?? renderMobilePage({ locale: this.locale() }))
+      return this.html(response, this.activeProduct?.renderPage?.(this.locale()) ?? renderMobilePage({ locale: this.locale(), productName: this.options.productName }))
     }
     if (request.method === 'GET' && url.pathname === '/api/session/stream') {
       this.verifyTrustedOrigin(request)

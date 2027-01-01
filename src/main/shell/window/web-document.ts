@@ -12,7 +12,8 @@ const MIME: Readonly<Record<string, string>> = {
   '.ico': 'image/x-icon'
 }
 
-const BOOT = '<script>globalThis.__DSH_BOOT_READY__ = Promise.withResolvers()</script>'
+// Use Electron's current theme for Canvas until the Host supplies the page palette.
+const BOOT = '<meta name="color-scheme" content="light dark"><script>globalThis.__DSH_BOOT_READY__ = Promise.withResolvers()</script>'
 
 const WITHHELD_RESPONSE_HEADERS = [
   'set-cookie',
@@ -88,16 +89,6 @@ export async function removeLegacyHostCookies(cookies: HostCookieStore, url: str
   for (const { name } of await cookies.get({ url: origin })) {
     if (name.startsWith('dsh-auth-')) await cookies.remove(origin, name)
   }
-}
-
-/** Exchange the Host launch URL for the cookie the shell keeps out of the page. */
-export async function authenticateWebHost(url: string): Promise<string> {
-  const response = await fetch(url, { redirect: 'manual' })
-  const cookie = response.headers.get('set-cookie')
-  await response.body?.cancel()
-  if (response.status !== 303 || cookie === null) throw new Error('Desktop Host authentication failed')
-  const end = cookie.indexOf(';')
-  return end < 0 ? cookie : cookie.slice(0, end)
 }
 
 /**

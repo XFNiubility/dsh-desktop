@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { electronNodeExecutable } from '../../src/main/shell/backend/electron-node-executable'
-import { DesktopHostFatalError, DesktopHostProcess, hostLaunchArguments, redactHostOutput } from '../../src/main/shell/backend/host-process'
+import { DesktopHostFatalError, DesktopHostProcess, hostLaunchArguments, hostStartupDeadline, redactHostOutput } from '../../src/main/shell/backend/host-process'
 import { packageManagerEnvironment } from '../../src/host/index'
 import { HIDE_CONSOLE_BOOTSTRAP_ENV } from 'dsh-desktop-market-installer/windows-hide-console'
 
@@ -31,16 +31,67 @@ describe('desktop host process', () => {
       projectDir: directory,
       dshHome: join(directory, 'harness'),
       profile: 'desktop',
-      environment: { FIXTURE_REPORT: report }
+      environment: { FIXTURE_REPORT: report, DSH_DESKTOP_PRODUCT_NAME: 'Example 桌面' }
     })
     await expect(host.start()).resolves.toEqual({ url: 'http://127.0.0.1:9/', injections: ['boot'] })
     expect(JSON.parse(await readFile(report, 'utf8'))).toEqual({
       home: join(directory, 'harness'),
       profile: 'desktop',
+      productName: 'Example 桌面',
       execPath: electron
     })
     await host.stop()
   })
+
+  it.each([['ready-before-starting', 'before the authentication handoff'],
+    ['duplicate-starting', 'repeated its authentication startup'], ['secret-url', 'invalid IPC event']])('rejects %s', async (mode, failure) => {
+    const directory = await mkdtemp(join(tmpdir(), 'shell-host-auth-'))
+    temporary.push(directory)
+    const host = new DesktopHostProcess({
+      node: electron, entry: fixture, runtimeDir: directory, projectDir: directory, dshHome: directory,
+      environment: { FIXTURE_MODE: mode }
+    })
+    try { await expect(host.start()).rejects.toThrow(failure) } finally { await host.stop() }
+    await expect(host.readyCookie()).rejects.toThrow()
+  })
+
+  it.each(['duplicate-ready', 'disconnect-ready'])('invalidates cookie on %s after startup', async mode => {
+    const directory = await mkdtemp(join(tmpdir(), 'shell-host-auth-'))
+    temporary.push(directory)
+    let failed: (error: Error) => void = () => {}
+    const failure = new Promise<Error>(resolve => { failed = resolve })
+    const host = new DesktopHostProcess({
+      node: electron, entry: fixture, runtimeDir: directory, projectDir: directory, dshHome: directory,
+      environment: { FIXTURE_MODE: mode }, onFailure: failed
+    })
+    try {
+      await host.start()
+      expect(await failure).toBeInstanceOf(Error)
+      await expect(host.readyCookie()).rejects.toThrow('unavailable')
+    } finally { await host.stop() }
+  })
+
+  it.each(['disconnect-stall', 'disconnect-crash'])('reports one bounded failure for %s', async mode => {
+    const directory = await mkdtemp(join(tmpdir(), 'shell-host-disconnect-'))
+    temporary.push(directory)
+    const reports: Error[] = []
+    const host = new DesktopHostProcess({
+      node: electron, entry: fixture, runtimeDir: directory, projectDir: directory, dshHome: directory,
+      environment: { FIXTURE_MODE: mode }, onFailure: error => { reports.push(error) }
+    })
+    try {
+      if (mode === 'disconnect-stall') {
+        await expect(host.start()).rejects.toThrow('authentication channel disconnected')
+      } else {
+        await expect(host.start()).rejects.toMatchObject({
+          message: 'dsh desktop host exited with 7',
+          diagnostic: 'dsh: fatal uncaught exception: test crash ?token=[redacted]'
+        })
+      }
+    } finally { await host.stop() }
+    expect(reports).toHaveLength(1)
+    await expect(host.readyCookie()).rejects.toBe(reports[0])
+  }, 5000)
 
   it('keeps the macOS Helper as its own executable', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'shell-host-'))
@@ -103,7 +154,8 @@ describe('desktop host process', () => {
       onOutput: (_source, chunk) => { chunks.push(chunk) },
       onProcessExit: () => { seenAtExit = chunks.join('') }
     })
-    await expect(host.start()).rejects.toThrow(/stopped/u)
+    await expect(host.start()).rejects.toThrow(/stopped|disconnected/u)
+    await host.stop()
     expect(seenAtExit).toContain('child-stdout')
     expect(seenAtExit).toContain('token=secret')
     expect(chunks.join('')).toBe(seenAtExit)
@@ -130,6 +182,57 @@ describe('desktop host process', () => {
     expect(launched.bootstrap).toBe(bootstrap)
     expect(launched.execArgv.includes('--import')).toBe(process.platform === 'win32')
     await host.stop()
+  })
+
+  it('keeps a host that becomes ready inside the startup deadline', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'shell-host-'))
+    temporary.push(directory)
+    const host = new DesktopHostProcess({
+      node: electron,
+      entry: fixture,
+      runtimeDir: directory,
+      projectDir: directory,
+      dshHome: directory,
+      startupDeadlineMs: 1_500,
+      environment: { FIXTURE_READY_DELAY_MS: '400' }
+    })
+    const started = Date.now()
+    try {
+      await expect(host.start()).resolves.toEqual({ url: 'http://127.0.0.1:9/', injections: ['boot'] })
+      expect(Date.now() - started).toBeGreaterThanOrEqual(400)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('stops a host that does not become ready within the startup deadline', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'shell-host-'))
+    temporary.push(directory)
+    const host = new DesktopHostProcess({
+      node: electron,
+      entry: fixture,
+      runtimeDir: directory,
+      projectDir: directory,
+      dshHome: directory,
+      startupDeadlineMs: 300,
+      environment: { FIXTURE_MODE: 'stall' }
+    })
+    const started = Date.now()
+    try {
+      await expect(host.start()).rejects.toThrow('dsh desktop host authentication/startup timed out')
+      const elapsed = Date.now() - started
+      expect(elapsed).toBeGreaterThanOrEqual(300)
+      expect(elapsed).toBeLessThan(2_000)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('uses the three minute deadline when production omits an override', async () => {
+    expect(hostStartupDeadline(undefined)).toBe(180_000)
+    expect(hostStartupDeadline(300)).toBe(300)
+    const source = await readFile(join(import.meta.dirname, '../../src/main/shell/backend/host-process.ts'), 'utf8')
+    expect(source.includes('hostStartupDeadline(this.options.startupDeadlineMs)')).toBe(true)
   })
 
   it('rejects a fatal host message', async () => {

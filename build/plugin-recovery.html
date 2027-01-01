@@ -573,7 +573,7 @@
       const model = JSON.parse(params.get('state') || '{}')
       document.documentElement.lang = model.locale === 'zh' ? 'zh-CN' : 'en'
       document.documentElement.dataset.theme = params.get('theme') || 'system'
-      document.title = model.badge || 'DSH Desktop'
+      document.title = model.brand || 'DSH Desktop'
 
       const setText = (id, value) => {
         const node = document.getElementById(id)
@@ -592,7 +592,7 @@
       setText('technical', model.rawError)
       setText('show-log', model.logLabel)
       setText('quit', model.quitLabel)
-      setText('community-label', model.locale === 'zh' ? '遇到问题？来社区交流' : 'Need help? Join our community')
+      setText('community-label', model.locale === 'zh' ? '遇到问题？前往 DSH 社区交流' : 'Need help? Visit the DSH community')
       setText('community-wechat-label', model.locale === 'zh' ? '微信群' : 'WeChat')
       setText('wechat-caption', model.locale === 'zh' ? '扫码加入 DSH 用户群' : 'Scan to join the DSH community')
       const wechat = document.getElementById('community-wechat')
@@ -635,23 +635,19 @@
       document.addEventListener('scroll', closeWechat, true)
       document.getElementById('community-discord').title = model.locale === 'zh'
         ? '在浏览器中打开 Discord 社区'
-        : 'Open our Discord community in your browser'
-      // No plugin to repair: the primary action itself enters Safe Mode, so the
-      // row collapses to that button and its note, centered together.
+        : 'Open the DSH Discord community in your browser'
+      // Legacy pages enter the repair Agent via the primary action. The new
+      // shell can offer Safe Mode independently of a one-time plugin skip.
       const safeModeOnly = model.safeModeOnly ?? (!model.canUninstall && !model.upgradeCandidate && !model.marketPrimary)
       document.getElementById('decision-row').classList.toggle('safe-mode-only', safeModeOnly)
       const safeModeBtn = document.getElementById('safe-mode')
       if (safeModeBtn) {
-        // The primary action already enters Safe Mode when no repair is available.
-        safeModeBtn.hidden = true
+        safeModeBtn.hidden = !model.showSafeMode
         safeModeBtn.textContent = model.safeModeLabel || (model.locale === 'zh' ? '进入安全模式' : 'Enter Safe Mode')
         safeModeBtn.addEventListener('click', () => {
-          safeModeBtn.disabled = true
-          primary.disabled = true
-          if (secondary) secondary.disabled = true
-          document.querySelectorAll('.plugin-upgrade-btn').forEach((btn) => { btn.disabled = true })
+          document.querySelectorAll('button').forEach(control => { control.disabled = true })
           safeModeBtn.textContent = model.locale === 'zh' ? '正在进入安全模式…' : 'Entering Safe Mode…'
-          void window.dshRecovery.action('agent', { prompt: repairAgentPrompt })
+          navigate('safe-mode')
         })
       }
 
@@ -707,7 +703,8 @@
       primary.addEventListener('click', () => {
         document.querySelectorAll('button').forEach(control => { control.disabled = true })
         primary.textContent = model.primaryBusyLabel
-        if (model.canRepair) navigate('auto-process')
+        if (model.primaryAction) navigate(model.primaryAction)
+        else if (model.canRepair) navigate('auto-process')
         else void window.dshRecovery.action('agent', { prompt: repairAgentPrompt })
       })
       document.getElementById('show-log').addEventListener('click', () => navigate('show-log'))
